@@ -1,0 +1,1081 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Spotter</title>
+  <style>
+    :root {
+      --bg: #0e1015;
+      --bg-elev: #151922;
+      --bg-card: #1b202b;
+      --bg-hover: #222836;
+      --border: #2a3142;
+      --text: #e6eaf2;
+      --text-muted: #8f9ab0;
+      --accent: #5b8cff;
+      --accent-hover: #4779f5;
+      --green: #22c55e;
+      --green-bg: rgba(34, 197, 94, 0.14);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.14);
+      --gray: #6b7280;
+      --gray-bg: rgba(107, 114, 128, 0.16);
+      --danger: #ef4444;
+      --radius: 8px;
+      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 13px;
+      line-height: 1.45;
+      overflow: hidden;
+    }
+
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+
+    .topbar {
+      height: 46px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 14px;
+      background: var(--bg-elev);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .brand {
+      font-weight: 700;
+      font-size: 14px;
+      letter-spacing: 0.02em;
+      color: #fff;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .brand-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--accent);
+      display: inline-block;
+    }
+
+    .file-pill {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--text-muted);
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      padding: 3px 8px;
+      border-radius: 6px;
+      max-width: 420px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    button {
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text);
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+      cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    }
+
+    button:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: #3a445b;
+    }
+
+    button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    button.active {
+      background: rgba(91, 140, 255, 0.2);
+      border-color: var(--accent);
+      color: #dbeafe;
+    }
+
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+      font-weight: 600;
+    }
+
+    button.primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    button.approve {
+      background: rgba(34, 197, 94, 0.16);
+      border-color: rgba(34, 197, 94, 0.45);
+      color: #86efac;
+      font-weight: 600;
+    }
+
+    button.approve:hover:not(:disabled) {
+      background: rgba(34, 197, 94, 0.25);
+      border-color: var(--green);
+    }
+
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid transparent;
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+    }
+
+    .status-waiting {
+      color: #86efac;
+      background: var(--green-bg);
+      border-color: rgba(34, 197, 94, 0.35);
+    }
+
+    .status-waiting .status-dot {
+      background: var(--green);
+    }
+
+    .status-working {
+      color: #fcd34d;
+      background: var(--amber-bg);
+      border-color: rgba(245, 158, 11, 0.35);
+    }
+
+    .status-working .status-dot {
+      background: var(--amber);
+    }
+
+    .status-offline {
+      color: #cbd5e1;
+      background: var(--gray-bg);
+      border-color: rgba(107, 114, 128, 0.35);
+    }
+
+    .status-offline .status-dot {
+      background: var(--gray);
+    }
+
+    .workspace {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+    }
+
+    .preview-pane {
+      flex: 1;
+      min-width: 0;
+      background: #fff;
+      position: relative;
+    }
+
+    iframe#artifact {
+      width: 100%;
+      height: 100%;
+      border: none;
+      display: block;
+      background: #fff;
+    }
+
+    .sidebar {
+      width: 360px;
+      min-width: 320px;
+      max-width: 460px;
+      background: var(--bg-elev);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .panel-section {
+      border-bottom: 1px solid var(--border);
+    }
+
+    .activity-header {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 12px;
+      background: transparent;
+      border: none;
+      border-radius: 0;
+      color: var(--text-muted);
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .activity-header:hover {
+      background: var(--bg-card);
+    }
+
+    .count-pill {
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+    }
+
+    .activity-body {
+      max-height: 180px;
+      overflow-y: auto;
+      padding: 0 12px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .activity-body.collapsed {
+      display: none;
+    }
+
+    .feed-item {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 12px;
+    }
+
+    .feed-item.agent {
+      border-left: 3px solid var(--accent);
+    }
+
+    .feed-item.sent {
+      border-left: 3px solid var(--green);
+    }
+
+    .feed-meta {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-bottom: 2px;
+      display: flex;
+      justify-content: space-between;
+    }
+
+    .drafts-header {
+      padding: 10px 12px 6px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    .drafts-list {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 4px 12px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .empty-state {
+      border: 1px dashed var(--border);
+      border-radius: var(--radius);
+      padding: 16px 12px;
+      color: var(--text-muted);
+      text-align: center;
+      font-size: 12px;
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 9px 10px;
+      cursor: pointer;
+      transition: border-color 0.12s ease, background 0.12s ease, box-shadow 0.15s ease;
+    }
+
+    .card:hover {
+      border-color: var(--accent);
+      background: var(--bg-hover);
+    }
+
+    .card.flash {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(91, 140, 255, 0.35);
+    }
+
+    .card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 5px;
+    }
+
+    .card-badges {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .pin-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 22px;
+      height: 18px;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: var(--accent);
+      color: #fff;
+      font-size: 11px;
+      font-weight: 700;
+    }
+
+    .kind-pill {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.07);
+      color: var(--text-muted);
+    }
+
+    .card-actions {
+      display: flex;
+      gap: 4px;
+    }
+
+    .icon-btn {
+      padding: 2px 6px;
+      font-size: 11px;
+      background: transparent;
+      border-color: transparent;
+      color: var(--text-muted);
+    }
+
+    .icon-btn:hover {
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.06);
+    }
+
+    .icon-btn.delete:hover {
+      color: #fca5a5;
+      background: rgba(239, 68, 68, 0.14);
+    }
+
+    .card-section {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-bottom: 3px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .card-quote {
+      font-size: 12px;
+      color: #cbd5e1;
+      background: rgba(0, 0, 0, 0.22);
+      border-left: 2px solid var(--border);
+      padding: 4px 7px;
+      border-radius: 4px;
+      margin-bottom: 6px;
+      word-break: break-word;
+    }
+
+    .card-comment {
+      font-size: 12.5px;
+      color: #fff;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .card-edit-area {
+      width: 100%;
+      min-height: 58px;
+      resize: vertical;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--accent);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-family: inherit;
+      font-size: 12px;
+      outline: none;
+    }
+
+    .card-edit-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 6px;
+      margin-top: 6px;
+    }
+
+    .composer {
+      border-top: 1px solid var(--border);
+      padding: 10px 12px 12px;
+      background: var(--bg-elev);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .composer textarea {
+      width: 100%;
+      min-height: 68px;
+      resize: vertical;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 9px;
+      font-family: inherit;
+      font-size: 12.5px;
+      outline: none;
+    }
+
+    .composer textarea:focus {
+      border-color: var(--accent);
+    }
+
+    .composer-buttons {
+      display: flex;
+      gap: 8px;
+    }
+
+    .composer-buttons .send-btn {
+      flex: 1;
+    }
+
+    .toast {
+      font-size: 11.5px;
+      color: #86efac;
+      min-height: 16px;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand"><span class="brand-dot"></span>spotter</span>
+        <span id="fileName" class="file-pill"></span>
+      </div>
+      <div class="topbar-actions">
+        <button id="inspectBtn" type="button"></button>
+        <button id="reloadBtn" type="button"></button>
+        <button id="langBtn" type="button"></button>
+        <span id="statusBadge" class="status-badge status-offline">
+          <span class="status-dot"></span>
+          <span id="statusLabel">Offline</span>
+        </span>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="preview-pane">
+        <iframe id="artifact" sandbox="allow-scripts allow-popups"></iframe>
+      </section>
+
+      <aside class="sidebar">
+        <div class="panel-section">
+          <button id="activityToggle" class="activity-header" type="button">
+            <span id="activityTitle"></span>
+            <span id="activityCount" class="count-pill">0</span>
+          </button>
+          <div id="activityBody" class="activity-body collapsed"></div>
+        </div>
+
+        <div class="drafts-header">
+          <span id="draftsTitle"></span>
+          <span id="draftsCount" class="count-pill">0</span>
+        </div>
+
+        <div id="draftsList" class="drafts-list"></div>
+
+        <div class="composer">
+          <textarea id="generalInput"></textarea>
+          <div id="toast" class="toast"></div>
+          <div class="composer-buttons">
+            <button id="sendBtn" class="primary send-btn" type="button"></button>
+            <button id="approveBtn" class="approve" type="button"></button>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <script>
+    window.__SPOTTER_BOOTSTRAP__ = __SPOTTER_BOOTSTRAP_DATA__;
+  </script>
+  <script>
+    (function () {
+      const boot = window.__SPOTTER_BOOTSTRAP__;
+      const I18N = {
+        en: {
+          inspect: "Inspect [I]",
+          reload: "Reload",
+          waiting: "Waiting",
+          working: "Working",
+          offline: "Offline",
+          activity: "Activity",
+          drafts: "Annotations",
+          emptyDrafts: "Select text or toggle Inspect [I] (or Alt+Click) to annotate elements.",
+          generalPlaceholder: "General feedback for the agent (Cmd/Ctrl+Enter to send)...",
+          send: "Send to Agent",
+          approve: "Approve",
+          edit: "Edit",
+          delete: "Delete",
+          save: "Save",
+          cancel: "Cancel",
+          kindText: "text",
+          kindElement: "element",
+          agentSaid: "Agent",
+          sentFeedback: "Sent feedback",
+          sentApproved: "Approved",
+          sentToast: "Feedback sent to agent.",
+          approvedToast: "Artifact approved. Review complete.",
+          errorEmpty: "Add at least one annotation or general comment.",
+          annotationsShort: "notes"
+        },
+        ru: {
+          inspect: "Инспектор [I]",
+          reload: "Обновить",
+          waiting: "Ждёт правок",
+          working: "В работе",
+          offline: "Офлайн",
+          activity: "История и ответы",
+          drafts: "Заметки",
+          emptyDrafts: "Выделите текст или включите Инспектор [I] (либо Alt+Click), чтобы добавить заметку.",
+          generalPlaceholder: "Общий комментарий агенту (Cmd/Ctrl+Enter — отправить)...",
+          send: "Отправить агенту",
+          approve: "Одобрить",
+          edit: "Изм.",
+          delete: "Удал.",
+          save: "Сохранить",
+          cancel: "Отмена",
+          kindText: "текст",
+          kindElement: "блок",
+          agentSaid: "Агент",
+          sentFeedback: "Отправлено агенту",
+          sentApproved: "Одобрено",
+          sentToast: "Правки отправлены агенту.",
+          approvedToast: "Артефакт одобрен. Ревью завершено.",
+          errorEmpty: "Добавьте хотя бы одну заметку или общий комментарий.",
+          annotationsShort: "заметок"
+        }
+      };
+
+      let lang = localStorage.getItem("spotter_lang") === "ru" ? "ru" : "en";
+      let pickerEnabled = false;
+      let savedScrollY = 0;
+      let activityCollapsed = true;
+      let drafts = [];
+      let editingId = null;
+      let agentStatus = boot.initialStatus || "offline";
+      let agentMessages = Array.isArray(boot.agentMessages) ? boot.agentMessages.slice() : [];
+      let sentHistory = Array.isArray(boot.sentHistory) ? boot.sentHistory.slice() : [];
+
+      const iframe = document.getElementById("artifact");
+      const fileNameEl = document.getElementById("fileName");
+      const inspectBtn = document.getElementById("inspectBtn");
+      const reloadBtn = document.getElementById("reloadBtn");
+      const langBtn = document.getElementById("langBtn");
+      const statusBadge = document.getElementById("statusBadge");
+      const statusLabel = document.getElementById("statusLabel");
+      const activityToggle = document.getElementById("activityToggle");
+      const activityTitle = document.getElementById("activityTitle");
+      const activityCount = document.getElementById("activityCount");
+      const activityBody = document.getElementById("activityBody");
+      const draftsTitle = document.getElementById("draftsTitle");
+      const draftsCount = document.getElementById("draftsCount");
+      const draftsList = document.getElementById("draftsList");
+      const generalInput = document.getElementById("generalInput");
+      const sendBtn = document.getElementById("sendBtn");
+      const approveBtn = document.getElementById("approveBtn");
+      const toastEl = document.getElementById("toast");
+
+      fileNameEl.textContent = boot.fileName;
+      fileNameEl.title = boot.filePath;
+
+      function t(key) {
+        return (I18N[lang] && I18N[lang][key]) || I18N.en[key] || key;
+      }
+
+      function postToIframe(msg) {
+        if (iframe.contentWindow) {
+          iframe.contentWindow.postMessage(msg, "*");
+        }
+      }
+
+      function syncPins() {
+        postToIframe({
+          type: "spotter:sync_pins",
+          pins: drafts.map((d, idx) => ({
+            id: d.id,
+            index: idx + 1,
+            selector: d.selector
+          }))
+        });
+      }
+
+      function showToast(msg, isError) {
+        toastEl.textContent = msg;
+        toastEl.style.color = isError ? "#fca5a5" : "#86efac";
+        if (msg) {
+          setTimeout(() => {
+            if (toastEl.textContent === msg) {
+              toastEl.textContent = "";
+            }
+          }, 3500);
+        }
+      }
+
+      function renderStatus() {
+        statusBadge.className = "status-badge status-" + agentStatus;
+        statusLabel.textContent = t(agentStatus);
+      }
+
+      function formatTime(ts) {
+        if (!ts) return "";
+        const d = new Date(ts * 1000);
+        return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      }
+
+      function renderActivity() {
+        const items = [];
+        agentMessages.forEach((m) => items.push({ type: "agent", ts: m.ts || 0, text: m.text }));
+        sentHistory.forEach((b) => items.push({
+          type: "sent",
+          ts: b.ts || 0,
+          kind: b.kind,
+          general_message: b.general_message,
+          count: (b.annotations || []).length
+        }));
+        items.sort((a, b) => a.ts - b.ts);
+
+        activityTitle.textContent = t("activity");
+        activityCount.textContent = String(items.length);
+        activityBody.classList.toggle("collapsed", activityCollapsed);
+        activityBody.innerHTML = "";
+
+        items.forEach((item) => {
+          const el = document.createElement("div");
+          el.className = "feed-item " + item.type;
+
+          const meta = document.createElement("div");
+          meta.className = "feed-meta";
+          const label = document.createElement("span");
+          if (item.type === "agent") {
+            label.textContent = t("agentSaid");
+          } else {
+            label.textContent = item.kind === "approved" ? t("sentApproved") : t("sentFeedback");
+          }
+          const timeEl = document.createElement("span");
+          timeEl.textContent = formatTime(item.ts);
+          meta.append(label, timeEl);
+
+          const body = document.createElement("div");
+          if (item.type === "agent") {
+            body.textContent = item.text;
+          } else {
+            const parts = [];
+            if (item.general_message) parts.push(item.general_message);
+            if (item.count > 0) parts.push(item.count + " " + t("annotationsShort"));
+            body.textContent = parts.join(" · ") || "—";
+          }
+          el.append(meta, body);
+          activityBody.appendChild(el);
+        });
+        activityBody.scrollTop = activityBody.scrollHeight;
+      }
+
+      function renderDrafts() {
+        draftsTitle.textContent = t("drafts");
+        draftsCount.textContent = String(drafts.length);
+        draftsList.innerHTML = "";
+
+        if (drafts.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "empty-state";
+          empty.textContent = t("emptyDrafts");
+          draftsList.appendChild(empty);
+          return;
+        }
+
+        drafts.forEach((draft, idx) => {
+          const card = document.createElement("div");
+          card.className = "card";
+          card.dataset.id = draft.id;
+
+          card.addEventListener("mouseenter", () => {
+            postToIframe({ type: "spotter:highlight", selector: draft.selector, scrollIntoView: false });
+          });
+          card.addEventListener("mouseleave", () => {
+            postToIframe({ type: "spotter:highlight", selector: null, scrollIntoView: false });
+          });
+          card.addEventListener("click", (ev) => {
+            if (ev.target.closest("button, textarea")) return;
+            postToIframe({ type: "spotter:highlight", selector: draft.selector, scrollIntoView: true });
+          });
+
+          const top = document.createElement("div");
+          top.className = "card-top";
+
+          const badges = document.createElement("div");
+          badges.className = "card-badges";
+          const pin = document.createElement("span");
+          pin.className = "pin-num";
+          pin.textContent = "#" + (idx + 1);
+          const kind = document.createElement("span");
+          kind.className = "kind-pill";
+          kind.textContent = draft.kind === "text" ? t("kindText") : t("kindElement");
+          badges.append(pin, kind);
+
+          const actions = document.createElement("div");
+          actions.className = "card-actions";
+          const editBtn = document.createElement("button");
+          editBtn.type = "button";
+          editBtn.className = "icon-btn";
+          editBtn.textContent = t("edit");
+          editBtn.addEventListener("click", () => {
+            editingId = draft.id;
+            renderDrafts();
+          });
+
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "icon-btn delete";
+          delBtn.textContent = t("delete");
+          delBtn.addEventListener("click", () => {
+            drafts = drafts.filter((d) => d.id !== draft.id);
+            if (editingId === draft.id) editingId = null;
+            renderDrafts();
+            syncPins();
+          });
+
+          actions.append(editBtn, delBtn);
+          top.append(badges, actions);
+          card.appendChild(top);
+
+          if (draft.heading) {
+            const sec = document.createElement("div");
+            sec.className = "card-section";
+            sec.textContent = draft.heading;
+            card.appendChild(sec);
+          }
+
+          if (draft.quote) {
+            const q = document.createElement("div");
+            q.className = "card-quote";
+            q.textContent = draft.quote;
+            card.appendChild(q);
+          }
+
+          if (editingId === draft.id) {
+            const ta = document.createElement("textarea");
+            ta.className = "card-edit-area";
+            ta.value = draft.comment;
+
+            const saveEdit = () => {
+              const val = ta.value.trim();
+              if (val) {
+                draft.comment = val;
+              }
+              editingId = null;
+              renderDrafts();
+            };
+
+            ta.addEventListener("keydown", (ev) => {
+              if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+                ev.preventDefault();
+                saveEdit();
+              } else if (ev.key === "Escape") {
+                editingId = null;
+                renderDrafts();
+              }
+            });
+
+            const editActions = document.createElement("div");
+            editActions.className = "card-edit-actions";
+            const cancelBtn = document.createElement("button");
+            cancelBtn.type = "button";
+            cancelBtn.textContent = t("cancel");
+            cancelBtn.addEventListener("click", () => {
+              editingId = null;
+              renderDrafts();
+            });
+            const saveBtn = document.createElement("button");
+            saveBtn.type = "button";
+            saveBtn.className = "primary";
+            saveBtn.textContent = t("save");
+            saveBtn.addEventListener("click", saveEdit);
+
+            editActions.append(cancelBtn, saveBtn);
+            card.append(ta, editActions);
+            setTimeout(() => ta.focus(), 0);
+          } else {
+            const comment = document.createElement("div");
+            comment.className = "card-comment";
+            comment.textContent = draft.comment;
+            comment.addEventListener("dblclick", () => {
+              editingId = draft.id;
+              renderDrafts();
+            });
+            card.appendChild(comment);
+          }
+
+          draftsList.appendChild(card);
+        });
+      }
+
+      function renderTexts() {
+        inspectBtn.textContent = t("inspect");
+        inspectBtn.classList.toggle("active", pickerEnabled);
+        reloadBtn.textContent = t("reload");
+        langBtn.textContent = lang === "en" ? "EN / RU" : "RU / EN";
+        generalInput.placeholder = t("generalPlaceholder");
+        sendBtn.textContent = t("send");
+        approveBtn.textContent = t("approve");
+        renderStatus();
+        renderActivity();
+        renderDrafts();
+      }
+
+      function setPicker(enabled) {
+        pickerEnabled = Boolean(enabled);
+        inspectBtn.classList.toggle("active", pickerEnabled);
+        postToIframe({ type: "spotter:set_picker", enabled: pickerEnabled });
+      }
+
+      function reloadIframe() {
+        iframe.src = "/raw/" + boot.sessionId + "/?t=" + Date.now();
+      }
+
+      async function apiPost(endpoint, payload) {
+        const resp = await fetch("/api/sessions/" + boot.sessionId + "/" + endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Spotter-Token": boot.token
+          },
+          body: JSON.stringify(payload)
+        });
+        if (!resp.ok) {
+          const text = await resp.text();
+          throw new Error(text || ("HTTP " + resp.status));
+        }
+        return resp.json();
+      }
+
+      async function handleSend() {
+        const general_message = generalInput.value.trim();
+        if (!general_message && drafts.length === 0) {
+          showToast(t("errorEmpty"), true);
+          return;
+        }
+        sendBtn.disabled = true;
+        approveBtn.disabled = true;
+        try {
+          const payload = {
+            general_message,
+            annotations: drafts.map(({ kind, quote, heading, selector, html_snippet, comment }) => ({
+              kind, quote, heading, selector, html_snippet, comment
+            }))
+          };
+          const res = await apiPost("feedback", payload);
+          drafts = [];
+          editingId = null;
+          generalInput.value = "";
+          if (res.batch) sentHistory.push(res.batch);
+          renderDrafts();
+          renderActivity();
+          syncPins();
+          showToast(t("sentToast"), false);
+        } catch (err) {
+          showToast(String(err), true);
+        } finally {
+          sendBtn.disabled = false;
+          approveBtn.disabled = false;
+        }
+      }
+
+      async function handleApprove() {
+        sendBtn.disabled = true;
+        approveBtn.disabled = true;
+        try {
+          const payload = {
+            message: generalInput.value.trim(),
+            annotations: drafts.map(({ kind, quote, heading, selector, html_snippet, comment }) => ({
+              kind, quote, heading, selector, html_snippet, comment
+            }))
+          };
+          const res = await apiPost("approve", payload);
+          drafts = [];
+          editingId = null;
+          generalInput.value = "";
+          if (res.batch) sentHistory.push(res.batch);
+          renderDrafts();
+          renderActivity();
+          syncPins();
+          showToast(t("approvedToast"), false);
+        } catch (err) {
+          showToast(String(err), true);
+        } finally {
+          sendBtn.disabled = false;
+          approveBtn.disabled = false;
+        }
+      }
+
+      inspectBtn.addEventListener("click", () => setPicker(!pickerEnabled));
+      reloadBtn.addEventListener("click", reloadIframe);
+      langBtn.addEventListener("click", () => {
+        lang = lang === "en" ? "ru" : "en";
+        localStorage.setItem("spotter_lang", lang);
+        renderTexts();
+        postToIframe({ type: "spotter:set_lang", lang });
+      });
+      activityToggle.addEventListener("click", () => {
+        activityCollapsed = !activityCollapsed;
+        renderActivity();
+      });
+      sendBtn.addEventListener("click", handleSend);
+      approveBtn.addEventListener("click", handleApprove);
+
+      generalInput.addEventListener("keydown", (ev) => {
+        if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+          ev.preventDefault();
+          handleSend();
+        }
+      });
+
+      document.addEventListener("keydown", (ev) => {
+        const tag = ev.target && ev.target.tagName;
+        if (tag === "INPUT" || tag === "TEXTAREA" || (ev.target && ev.target.isContentEditable)) {
+          return;
+        }
+        if ((ev.key === "i" || ev.key === "I") && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+          ev.preventDefault();
+          setPicker(!pickerEnabled);
+        }
+      });
+
+      window.addEventListener("message", (event) => {
+        if (event.source !== iframe.contentWindow) return;
+        const msg = event.data;
+        if (!msg || typeof msg !== "object") return;
+
+        if (msg.type === "spotter:ready") {
+          postToIframe({ type: "spotter:set_lang", lang });
+          postToIframe({ type: "spotter:set_picker", enabled: pickerEnabled });
+          postToIframe({ type: "spotter:restore_scroll", y: savedScrollY });
+          syncPins();
+        } else if (msg.type === "spotter:scroll") {
+          if (typeof msg.y === "number") {
+            savedScrollY = msg.y;
+          }
+        } else if (msg.type === "spotter:picker_state") {
+          pickerEnabled = Boolean(msg.enabled);
+          inspectBtn.classList.toggle("active", pickerEnabled);
+        } else if (msg.type === "spotter:add_annotation" && msg.payload) {
+          const item = Object.assign(
+            { id: "ann_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7) },
+            msg.payload
+          );
+          drafts.push(item);
+          renderDrafts();
+          syncPins();
+        } else if (msg.type === "spotter:focus_annotation" && msg.id) {
+          const card = draftsList.querySelector('[data-id="' + CSS.escape(msg.id) + '"]');
+          if (card) {
+            card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            card.classList.add("flash");
+            setTimeout(() => card.classList.remove("flash"), 1200);
+          }
+        }
+      });
+
+      const es = new EventSource("/events/" + boot.sessionId + "?token=" + encodeURIComponent(boot.token));
+      es.addEventListener("reload", () => {
+        reloadIframe();
+      });
+      es.addEventListener("agent_status", (ev) => {
+        try {
+          const data = JSON.parse(ev.data);
+          if (data && data.status) {
+            agentStatus = data.status;
+            renderStatus();
+          }
+        } catch (_) {}
+      });
+      es.addEventListener("agent_message", (ev) => {
+        try {
+          const data = JSON.parse(ev.data);
+          if (data && data.text) {
+            agentMessages.push(data);
+            activityCollapsed = false;
+            renderActivity();
+          }
+        } catch (_) {}
+      });
+
+      renderTexts();
+      iframe.src = "/raw/" + boot.sessionId + "/";
+    })();
+  </script>
+</body>
+</html>

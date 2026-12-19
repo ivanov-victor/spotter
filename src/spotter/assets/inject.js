@@ -1,0 +1,459 @@
+(function () {
+  if (window.__SPOTTER_INJECTED__) return;
+  window.__SPOTTER_INJECTED__ = true;
+
+  const I18N = {
+    en: {
+      addNote: "+ Note",
+      placeholder: "Write feedback (Cmd/Ctrl+Enter to save, Esc to cancel)...",
+      save: "Add",
+      cancel: "Cancel"
+    },
+    ru: {
+      addNote: "+ Заметка",
+      placeholder: "Комментарий (Cmd/Ctrl+Enter — сохранить, Esc — отмена)...",
+      save: "Добавить",
+      cancel: "Отмена"
+    }
+  };
+
+  let lang = "en";
+  let pickerEnabled = false;
+  let hoveredEl = null;
+  let pins = [];
+  let pendingDraft = null;
+  let scrollRaf = null;
+  let lastScrollSent = 0;
+
+  const host = document.createElement("div");
+  host.setAttribute("data-spotter-host", "true");
+  host.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
+  document.documentElement.appendChild(host);
+
+  const shadow = host.attachShadow({ mode: "open" });
+
+  const style = document.createElement("style");
+  style.textContent = `
+    :host { all: initial; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    .box { position: fixed; pointer-events: none; border: 2px solid #5b8cff; background: rgba(91, 140, 255, 0.12); border-radius: 4px; display: none; box-sizing: border-box; }
+    .box.sidebar-hl { border-color: #f59e0b; background: rgba(245, 158, 11, 0.16); }
+    .tag-badge { position: fixed; pointer-events: none; background: #151922; color: #dbeafe; border: 1px solid #5b8cff; font-size: 11px; font-family: ui-monospace, Menlo, monospace; padding: 2px 6px; border-radius: 4px; display: none; white-space: nowrap; max-width: 280px; overflow: hidden; text-overflow: ellipsis; }
+    .float-btn { position: fixed; pointer-events: auto; background: #151922; color: #fff; border: 1px solid #5b8cff; border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 600; cursor: pointer; box-shadow: 0 4px 14px rgba(0,0,0,0.35); display: none; }
+    .float-btn:hover { background: #5b8cff; }
+    .popover { position: fixed; pointer-events: auto; width: 290px; background: #151922; color: #e6eaf2; border: 1px solid #3a445b; border-radius: 8px; padding: 10px; box-shadow: 0 10px 28px rgba(0,0,0,0.45); display: none; box-sizing: border-box; }
+    .popover-quote { font-size: 11.5px; color: #9fb0cc; background: rgba(0,0,0,0.28); border-left: 2px solid #5b8cff; padding: 4px 6px; margin-bottom: 8px; border-radius: 3px; max-height: 52px; overflow: hidden; }
+    .popover textarea { width: 100%; min-height: 64px; box-sizing: border-box; resize: vertical; background: #0e1015; color: #e6eaf2; border: 1px solid #2a3142; border-radius: 6px; padding: 6px 8px; font-family: inherit; font-size: 12px; outline: none; }
+    .popover textarea:focus { border-color: #5b8cff; }
+    .popover-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 8px; }
+    .popover button { font-family: inherit; font-size: 12px; padding: 4px 10px; border-radius: 5px; border: 1px solid #2a3142; background: #1b202b; color: #e6eaf2; cursor: pointer; }
+    .popover button.primary { background: #5b8cff; border-color: #5b8cff; color: #fff; font-weight: 600; }
+    .pins-layer { position: fixed; inset: 0; pointer-events: none; }
+    .pin { position: fixed; pointer-events: auto; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 999px; background: #5b8cff; color: #fff; border: 2px solid #fff; font-size: 11px; font-weight: 700; display: flex; align-items: center; justify-content: center; cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,0.4); transform: translate(-50%, -50%); }
+    .pin:hover { background: #3b73f5; transform: translate(-50%, -50%) scale(1.1); }
+  `;
+
+  const hoverBox = document.createElement("div");
+  hoverBox.className = "box";
+
+  const sidebarBox = document.createElement("div");
+  sidebarBox.className = "box sidebar-hl";
+
+  const tagBadge = document.createElement("div");
+  tagBadge.className = "tag-badge";
+
+  const floatBtn = document.createElement("button");
+  floatBtn.type = "button";
+  floatBtn.className = "float-btn";
+
+  const popover = document.createElement("div");
+  popover.className = "popover";
+
+  const popQuote = document.createElement("div");
+  popQuote.className = "popover-quote";
+
+  const popTextarea = document.createElement("textarea");
+
+  const popActions = document.createElement("div");
+  popActions.className = "popover-actions";
+
+  const cancelBtn = document.createElement("button");
+  cancelBtn.type = "button";
+
+  const saveBtn = document.createElement("button");
+  saveBtn.type = "button";
+  saveBtn.className = "primary";
+
+  popActions.append(cancelBtn, saveBtn);
+  popover.append(popQuote, popTextarea, popActions);
+
+  const pinsLayer = document.createElement("div");
+  pinsLayer.className = "pins-layer";
+
+  shadow.append(style, pinsLayer, sidebarBox, hoverBox, tagBadge, floatBtn, popover);
+
+  function t(key) {
+    return (I18N[lang] && I18N[lang][key]) || I18N.en[key] || key;
+  }
+
+  function applyLang() {
+    floatBtn.textContent = t("addNote");
+    popTextarea.placeholder = t("placeholder");
+    saveBtn.textContent = t("save");
+    cancelBtn.textContent = t("cancel");
+  }
+
+  function postToShell(msg) {
+    window.parent.postMessage(msg, "*");
+  }
+
+  function normalizeText(raw, limit) {
+    const clean = (raw || "").replace(/\s+/g, " ").trim();
+    if (!clean) return "";
+    return clean.length > limit ? clean.slice(0, limit - 1) + "…" : clean;
+  }
+
+  function isMeaningfulSvgGroup(el) {
+    if (!el || el.tagName.toLowerCase() !== "g") return false;
+    if (el.id) return true;
+    const cls = typeof el.className === "string" ? el.className : (el.className && el.className.baseVal) || "";
+    return /\b(node|cluster|edgeLabel|actor|label|task|slice|legend)\b/i.test(cls);
+  }
+
+  function resolveTargetElement(node) {
+    if (!node) return null;
+    let el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
+    if (!el || el === host || host.contains(el)) return null;
+    if (el === document.documentElement || el === document.body) return el;
+
+    if (el instanceof SVGElement && el.tagName.toLowerCase() !== "svg") {
+      let cur = el;
+      let svgRoot = null;
+      while (cur && cur !== document.body) {
+        if (isMeaningfulSvgGroup(cur)) return cur;
+        if (cur.tagName && cur.tagName.toLowerCase() === "svg") {
+          svgRoot = cur;
+          break;
+        }
+        cur = cur.parentElement;
+      }
+      if (svgRoot) return svgRoot;
+    }
+    return el;
+  }
+
+  function buildSelector(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return "";
+    if (el.id && document.querySelectorAll("#" + CSS.escape(el.id)).length === 1) {
+      return "#" + CSS.escape(el.id);
+    }
+
+    const parts = [];
+    let cur = el;
+    let depth = 0;
+    while (cur && cur.nodeType === Node.ELEMENT_NODE && cur !== document.documentElement && depth < 4) {
+      const tag = cur.tagName.toLowerCase();
+      if (cur.id && document.querySelectorAll("#" + CSS.escape(cur.id)).length === 1) {
+        parts.unshift("#" + CSS.escape(cur.id));
+        break;
+      }
+      let part = tag;
+      const parent = cur.parentElement;
+      if (parent) {
+        const siblings = Array.from(parent.children).filter((c) => c.tagName === cur.tagName);
+        if (siblings.length > 1) {
+          part += ":nth-of-type(" + (siblings.indexOf(cur) + 1) + ")";
+        }
+      }
+      parts.unshift(part);
+      cur = parent;
+      depth += 1;
+    }
+    return parts.join(" > ");
+  }
+
+  function findNearestHeading(el) {
+    if (!el) return "";
+    const headings = Array.from(document.querySelectorAll("h1, h2, h3"));
+    let nearest = "";
+    for (const h of headings) {
+      if (h === el || h.contains(el)) {
+        return normalizeText(h.innerText || h.textContent, 120);
+      }
+      const pos = h.compareDocumentPosition(el);
+      if (pos & Node.DOCUMENT_POSITION_FOLLOWING) {
+        nearest = normalizeText(h.innerText || h.textContent, 120);
+      } else {
+        break;
+      }
+    }
+    return nearest;
+  }
+
+  function describeElement(el) {
+    const tag = el.tagName.toLowerCase();
+    const idPart = el.id ? "#" + el.id : "";
+    const clsRaw = typeof el.className === "string" ? el.className : (el.className && el.className.baseVal) || "";
+    const clsPart = clsRaw
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((c) => "." + c)
+      .join("");
+    return tag + idPart + clsPart;
+  }
+
+  function positionRectBox(boxEl, rect) {
+    boxEl.style.display = "block";
+    boxEl.style.left = rect.left + "px";
+    boxEl.style.top = rect.top + "px";
+    boxEl.style.width = Math.max(4, rect.width) + "px";
+    boxEl.style.height = Math.max(4, rect.height) + "px";
+  }
+
+  function hideHover() {
+    hoveredEl = null;
+    hoverBox.style.display = "none";
+    tagBadge.style.display = "none";
+  }
+
+  function updateHover(el) {
+    if (!el || el === document.documentElement || el === document.body) {
+      hideHover();
+      return;
+    }
+    hoveredEl = el;
+    const rect = el.getBoundingClientRect();
+    positionRectBox(hoverBox, rect);
+    tagBadge.textContent = describeElement(el);
+    tagBadge.style.display = "block";
+    tagBadge.style.left = Math.max(6, Math.min(window.innerWidth - 200, rect.left)) + "px";
+    tagBadge.style.top = Math.max(6, rect.top > 26 ? rect.top - 24 : rect.bottom + 4) + "px";
+  }
+
+  function clampPopoverPosition(anchorRect) {
+    const width = 290;
+    const left = Math.max(8, Math.min(window.innerWidth - width - 8, anchorRect.left));
+    const top = anchorRect.bottom + 170 < window.innerHeight
+      ? anchorRect.bottom + 8
+      : Math.max(8, anchorRect.top - 165);
+    popover.style.left = left + "px";
+    popover.style.top = top + "px";
+  }
+
+  function openPopover(draft, anchorRect) {
+    pendingDraft = draft;
+    floatBtn.style.display = "none";
+    popQuote.textContent = draft.quote || draft.selector;
+    popTextarea.value = "";
+    popover.style.display = "block";
+    clampPopoverPosition(anchorRect);
+    setTimeout(() => popTextarea.focus(), 0);
+  }
+
+  function closePopover() {
+    pendingDraft = null;
+    popover.style.display = "none";
+    popTextarea.value = "";
+  }
+
+  function submitPopover() {
+    if (!pendingDraft) return;
+    const comment = popTextarea.value.trim();
+    if (!comment) return;
+    const payload = Object.assign({}, pendingDraft, { comment });
+    closePopover();
+    window.getSelection()?.removeAllRanges();
+    postToShell({ type: "spotter:add_annotation", payload });
+  }
+
+  function buildDraft(kind, el, quoteOverride) {
+    const quote = normalizeText(quoteOverride || el.innerText || el.textContent, 160);
+    const heading = findNearestHeading(el);
+    const selector = buildSelector(el);
+    const html_snippet = normalizeText(el.outerHTML, 300);
+    return { kind, quote, heading, selector, html_snippet };
+  }
+
+  function renderPins() {
+    pinsLayer.innerHTML = "";
+    for (const pin of pins) {
+      if (!pin.selector) continue;
+      let target = null;
+      try {
+        target = document.querySelector(pin.selector);
+      } catch (_) {
+        target = null;
+      }
+      if (!target) continue;
+      const rect = target.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) continue;
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "pin";
+      btn.textContent = "#" + pin.index;
+      btn.style.left = Math.max(12, Math.min(window.innerWidth - 12, rect.right - 4)) + "px";
+      btn.style.top = Math.max(12, Math.min(window.innerHeight - 12, rect.top + 4)) + "px";
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        postToShell({ type: "spotter:focus_annotation", id: pin.id });
+      });
+      pinsLayer.appendChild(btn);
+    }
+  }
+
+  function schedulePinRender() {
+    if (scrollRaf) return;
+    scrollRaf = requestAnimationFrame(() => {
+      scrollRaf = null;
+      renderPins();
+    });
+  }
+
+  cancelBtn.addEventListener("click", closePopover);
+  saveBtn.addEventListener("click", submitPopover);
+
+  popTextarea.addEventListener("keydown", (ev) => {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+      ev.preventDefault();
+      submitPopover();
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      closePopover();
+    }
+  });
+
+  document.addEventListener("mousemove", (ev) => {
+    if (!pickerEnabled || pendingDraft) return;
+    const target = resolveTargetElement(document.elementFromPoint(ev.clientX, ev.clientY));
+    if (target !== hoveredEl) {
+      updateHover(target);
+    }
+  }, true);
+
+  document.addEventListener("click", (ev) => {
+    if (ev.composedPath().includes(host)) return;
+    if (!pickerEnabled && !ev.altKey) return;
+
+    const target = resolveTargetElement(ev.target);
+    if (!target) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    hideHover();
+    openPopover(buildDraft("element", target), target.getBoundingClientRect());
+  }, true);
+
+  document.addEventListener("mouseup", (ev) => {
+    if (ev.composedPath().includes(host) || pickerEnabled || ev.altKey) return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      floatBtn.style.display = "none";
+      return;
+    }
+    const text = normalizeText(sel.toString(), 160);
+    if (text.length < 2) {
+      floatBtn.style.display = "none";
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    const anchorEl = resolveTargetElement(range.commonAncestorContainer);
+    if (!anchorEl) return;
+
+    const rect = range.getBoundingClientRect();
+    floatBtn.style.display = "block";
+    floatBtn.style.left = Math.max(8, Math.min(window.innerWidth - 110, rect.right - 30)) + "px";
+    floatBtn.style.top = Math.max(8, rect.top > 34 ? rect.top - 32 : rect.bottom + 6) + "px";
+
+    floatBtn.onclick = (btnEv) => {
+      btnEv.preventDefault();
+      btnEv.stopPropagation();
+      openPopover(buildDraft("text", anchorEl, text), rect);
+    };
+  });
+
+  document.addEventListener("mousedown", (ev) => {
+    if (ev.composedPath().includes(host)) return;
+    floatBtn.style.display = "none";
+  });
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      if (pendingDraft) {
+        closePopover();
+        return;
+      }
+      if (pickerEnabled) {
+        pickerEnabled = false;
+        hideHover();
+        postToShell({ type: "spotter:picker_state", enabled: false });
+      }
+      return;
+    }
+
+    const tag = ev.target && ev.target.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || (ev.target && ev.target.isContentEditable)) {
+      return;
+    }
+    if ((ev.key === "i" || ev.key === "I") && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+      ev.preventDefault();
+      pickerEnabled = !pickerEnabled;
+      if (!pickerEnabled) hideHover();
+      postToShell({ type: "spotter:picker_state", enabled: pickerEnabled });
+    }
+  });
+
+  window.addEventListener("scroll", () => {
+    schedulePinRender();
+    const now = Date.now();
+    if (now - lastScrollSent >= 150) {
+      lastScrollSent = now;
+      postToShell({ type: "spotter:scroll", y: window.scrollY });
+    }
+  }, { passive: true });
+
+  window.addEventListener("resize", schedulePinRender, { passive: true });
+
+  window.addEventListener("message", (event) => {
+    const msg = event.data;
+    if (!msg || typeof msg !== "object") return;
+
+    if (msg.type === "spotter:set_lang" && msg.lang) {
+      lang = msg.lang === "ru" ? "ru" : "en";
+      applyLang();
+    } else if (msg.type === "spotter:set_picker") {
+      pickerEnabled = Boolean(msg.enabled);
+      if (!pickerEnabled) hideHover();
+    } else if (msg.type === "spotter:restore_scroll" && typeof msg.y === "number") {
+      window.scrollTo(0, msg.y);
+      requestAnimationFrame(() => window.scrollTo(0, msg.y));
+    } else if (msg.type === "spotter:sync_pins" && Array.isArray(msg.pins)) {
+      pins = msg.pins;
+      schedulePinRender();
+    } else if (msg.type === "spotter:highlight") {
+      if (!msg.selector) {
+        sidebarBox.style.display = "none";
+        return;
+      }
+      try {
+        const el = document.querySelector(msg.selector);
+        if (!el) {
+          sidebarBox.style.display = "none";
+          return;
+        }
+        if (msg.scrollIntoView) {
+          el.scrollIntoView({ behavior: "smooth", block: "center" });
+          requestAnimationFrame(() => positionRectBox(sidebarBox, el.getBoundingClientRect()));
+        } else {
+          positionRectBox(sidebarBox, el.getBoundingClientRect());
+        }
+      } catch (_) {
+        sidebarBox.style.display = "none";
+      }
+    }
+  });
+
+  applyLang();
+  postToShell({ type: "spotter:ready" });
+})();

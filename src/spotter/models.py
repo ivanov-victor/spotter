@@ -1,0 +1,109 @@
+"""Data models and session state structures for the Spotter daemon."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+
+class OpenSessionRequest(BaseModel):
+    """Payload to open or register an HTML artifact session."""
+
+    path: str
+
+
+class AnnotationItem(BaseModel):
+    """Single text or element annotation captured in the browser."""
+
+    kind: Literal["text", "element"]
+    quote: str = ""
+    heading: str = ""
+    selector: str = ""
+    html_snippet: str = ""
+    comment: str
+
+
+class FeedbackRequest(BaseModel):
+    """Batch of user feedback submitted from the review sidebar."""
+
+    general_message: str = ""
+    annotations: list[AnnotationItem] = Field(default_factory=list)
+
+
+class ApproveRequest(BaseModel):
+    """Explicit approval payload with optional final note or annotations."""
+
+    message: str = ""
+    annotations: list[AnnotationItem] = Field(default_factory=list)
+
+
+class SayRequest(BaseModel):
+    """Short status message sent by the agent to the browser sidebar."""
+
+    message: str
+
+
+@dataclass(slots=True)
+class AgentMessage:
+    """Status message emitted by the agent via `spotter say`."""
+
+    text: str
+    ts: float = field(default_factory=time.time)
+
+
+@dataclass(slots=True)
+class SentBatch:
+    """Submitted feedback or approval batch stored for sidebar history."""
+
+    kind: Literal["feedback", "approved"]
+    general_message: str
+    annotations: list[dict]
+    ts: float = field(default_factory=time.time)
+
+
+@dataclass(slots=True)
+class PollEvent:
+    """Queued event waiting to be delivered to `spotter poll`."""
+
+    event_type: Literal["feedback", "approved", "closed"]
+    general_message: str = ""
+    annotations: list[dict] = field(default_factory=list)
+    ts: float = field(default_factory=time.time)
+
+
+@dataclass
+class SessionState:
+    """In-memory runtime state for a single reviewed HTML file."""
+
+    session_id: str
+    file_path: Path
+    last_mtime_ns: int | None = None
+    last_size: int | None = None
+    sse_queues: set[asyncio.Queue[tuple[str, dict]]] = field(default_factory=set)
+    had_viewer: bool = False
+    close_timer: asyncio.Task[None] | None = None
+    pending_events: list[PollEvent] = field(default_factory=list)
+    event_signal: asyncio.Event = field(default_factory=asyncio.Event)
+    active_poll_id: str | None = None
+    poll_cancel_events: dict[str, asyncio.Event] = field(default_factory=dict)
+    last_feedback_delivered_at: float | None = None
+    agent_messages: deque[AgentMessage] = field(default_factory=lambda: deque(maxlen=50))
+    sent_history: deque[SentBatch] = field(default_factory=lambda: deque(maxlen=50))
+
+    def agent_status(self, now: float | None = None) -> Literal["waiting", "working", "offline"]:
+        """Return current agent lifecycle badge state for the UI."""
+        if self.active_poll_id is not None:
+            return "waiting"
+        current_time = time.time() if now is None else now
+        if (
+            self.last_feedback_delivered_at is not None
+            and (current_time - self.last_feedback_delivered_at) < 300.0
+        ):
+            return "working"
+        return "offline"

@@ -1,0 +1,403 @@
+"""Stdlib-only CLI entrypoint for Spotter."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+from pathlib import Path
+from typing import Any
+
+
+def _spotter_home() -> Path:
+    return Path(os.environ.get("SPOTTER_HOME", str(Path.home() / ".spotter")))
+
+
+def _daemon_json_path() -> Path:
+    return _spotter_home() / "daemon.json"
+
+
+def _compute_session_id(resolved_path: Path) -> str:
+    return hashlib.sha256(str(resolved_path).encode("utf-8")).hexdigest()[:12]
+
+
+def _read_daemon_info() -> dict[str, Any] | None:
+    path = _daemon_json_path()
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if not all(k in data for k in ("host", "port", "token", "pid")):
+        return None
+    return data
+
+
+def _http_json(
+    method: str,
+    url: str,
+    *,
+    token: str | None = None,
+    payload: dict[str, Any] | None = None,
+    timeout: float | None = 5.0,
+) -> tuple[int, dict[str, Any]]:
+    headers: dict[str, str] = {}
+    body: bytes | None = None
+    if token is not None:
+        headers["X-Spotter-Token"] = token
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(payload).encode("utf-8")
+
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            err_body = json.loads(raw)
+        except ValueError:
+            err_body = {"detail": raw or str(exc)}
+        return exc.code, err_body
+
+
+def _is_daemon_healthy(info: dict[str, Any], timeout: float = 0.5) -> bool:
+    url = f"http://{info['host']}:{info['port']}/api/health"
+    try:
+        status, data = _http_json("GET", url, timeout=timeout)
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+    return status == 200 and data.get("ok") is True
+
+
+def _ensure_daemon() -> dict[str, Any]:
+    existing = _read_daemon_info()
+    if existing is not None and _is_daemon_healthy(existing, timeout=0.5):
+        return existing
+
+    home = _spotter_home()
+    home.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(home, 0o700)
+
+    lock_path = home / "daemon.lock"
+    log_path = home / "daemon.log"
+
+    with open(lock_path, "a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            existing = _read_daemon_info()
+            if existing is not None and _is_daemon_healthy(existing, timeout=0.5):
+                return existing
+
+            log_handle = open(log_path, "ab")
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-m", "spotter.daemon"],
+                    start_new_session=True,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_handle,
+                    stderr=log_handle,
+                    close_fds=True,
+                )
+            finally:
+                log_handle.close()
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                info = _read_daemon_info()
+                if info is not None and info.get("pid") == proc.pid and _is_daemon_healthy(info, timeout=0.5):
+                    return info
+                if proc.poll() is not None:
+                    raise RuntimeError(
+                        f"Spotter daemon exited early (code {proc.returncode}). Check {log_path}"
+                    )
+                time.sleep(0.05)
+
+            raise RuntimeError(f"Timed out waiting for Spotter daemon startup. Check {log_path}")
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _base_url(info: dict[str, Any]) -> str:
+    return f"http://{info['host']}:{info['port']}"
+
+
+def _resolve_existing_file(path_arg: str) -> Path:
+    resolved = Path(path_arg).expanduser().resolve()
+    if not resolved.exists() or not resolved.is_file():
+        print(f"error: file not found: {resolved}", file=sys.stderr)
+        raise SystemExit(1)
+    return resolved
+
+
+def _open_session(info: dict[str, Any], file_path: Path) -> dict[str, Any]:
+    status, data = _http_json(
+        "POST",
+        f"{_base_url(info)}/api/sessions/open",
+        token=info["token"],
+        payload={"path": str(file_path)},
+        timeout=5.0,
+    )
+    if status != 200:
+        raise RuntimeError(f"Failed to open session ({status}): {data.get('detail', data)}")
+    return data
+
+
+def _format_annotations_lines(annotations: list[dict[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    if not annotations:
+        return lines
+    lines.append(f"Annotations ({len(annotations)}):")
+    for idx, ann in enumerate(annotations, start=1):
+        kind = ann.get("kind", "element")
+        heading = (ann.get("heading") or "").strip()
+        quote = (ann.get("quote") or "").strip()
+        selector = (ann.get("selector") or "").strip()
+        html_snippet = (ann.get("html_snippet") or "").strip()
+        comment = (ann.get("comment") or "").strip()
+
+        header = f"{idx}. [{kind}]"
+        if heading:
+            header += f' Section: "{heading}"'
+        lines.append(header)
+        if quote:
+            label = "Quote" if kind == "text" else "Text"
+            lines.append(f'   {label}: "{quote}"')
+        if selector:
+            lines.append(f"   Selector: {selector}")
+        if html_snippet:
+            lines.append(f"   HTML: {html_snippet}")
+        lines.append(f"   Comment: {comment}")
+        if idx < len(annotations):
+            lines.append("")
+    return lines
+
+
+def _format_poll_output(data: dict[str, Any], file_path: Path) -> str:
+    status = data.get("status", "waiting")
+    abs_file = data.get("file") or str(file_path)
+
+    if status == "waiting":
+        return (
+            "status: waiting\n"
+            f"message: No user feedback submitted yet. Call `spotter poll {abs_file}` again to keep waiting."
+        )
+
+    if status == "closed":
+        return (
+            "status: closed\n"
+            f"file: {abs_file}\n"
+            "message: User closed the review tab. Stop polling unless asked to reopen."
+        )
+
+    if status == "superseded":
+        return (
+            "status: superseded\n"
+            f"file: {abs_file}\n"
+            "message: Another spotter poll took over this session."
+        )
+
+    lines = [f"status: {status}", f"file: {abs_file}"]
+    general_message = (data.get("general_message") or "").strip()
+    annotations = data.get("annotations") or []
+
+    if general_message:
+        lines.extend(["", "General message:", general_message])
+    if annotations:
+        lines.append("")
+        lines.extend(_format_annotations_lines(annotations))
+    if status == "approved":
+        lines.extend(["", "message: User approved the artifact. Review complete."])
+
+    return "\n".join(lines)
+
+
+def _cmd_open(args: argparse.Namespace) -> int:
+    file_path = _resolve_existing_file(args.file)
+    info = _ensure_daemon()
+    session_data = _open_session(info, file_path)
+    url = session_data["url"]
+    has_viewers = bool(session_data.get("has_active_viewers"))
+
+    if not args.no_browser and (args.force_open or not has_viewers):
+        webbrowser.open(url)
+
+    print(
+        "\n".join(
+            [
+                "status: opened",
+                f"file: {file_path}",
+                f"url: {url}",
+                f"next: Run `spotter poll {file_path}` to wait for user feedback.",
+            ]
+        )
+    )
+    return 0
+
+
+def _cmd_poll(args: argparse.Namespace) -> int:
+    file_path = _resolve_existing_file(args.file)
+    info = _ensure_daemon()
+    sid = _compute_session_id(file_path)
+    timeout_val = float(args.timeout)
+    query = urllib.parse.urlencode({"timeout": str(timeout_val)})
+    poll_url = f"{_base_url(info)}/api/sessions/{sid}/poll?{query}"
+    http_timeout = None if timeout_val <= 0 else timeout_val + 15.0
+
+    status, data = _http_json("GET", poll_url, token=info["token"], timeout=http_timeout)
+    if status == 404:
+        _open_session(info, file_path)
+        status, data = _http_json("GET", poll_url, token=info["token"], timeout=http_timeout)
+
+    if status != 200:
+        print(f"error: poll failed ({status}): {data.get('detail', data)}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(_format_poll_output(data, file_path))
+    return 0
+
+
+def _cmd_say(args: argparse.Namespace) -> int:
+    file_path = _resolve_existing_file(args.file)
+    info = _ensure_daemon()
+    sid = _compute_session_id(file_path)
+    say_url = f"{_base_url(info)}/api/sessions/{sid}/say"
+
+    status, data = _http_json(
+        "POST",
+        say_url,
+        token=info["token"],
+        payload={"message": args.message},
+        timeout=5.0,
+    )
+    if status == 404:
+        _open_session(info, file_path)
+        status, data = _http_json(
+            "POST",
+            say_url,
+            token=info["token"],
+            payload={"message": args.message},
+            timeout=5.0,
+        )
+
+    if status != 200:
+        print(f"error: say failed ({status}): {data.get('detail', data)}", file=sys.stderr)
+        return 1
+
+    print("status: sent")
+    return 0
+
+
+def _is_pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError as exc:
+        return exc.errno != errno.ESRCH
+    return True
+
+
+def _cmd_stop(_args: argparse.Namespace) -> int:
+    info = _read_daemon_info()
+    if info is None:
+        print("status: stopped")
+        return 0
+
+    pid = int(info["pid"])
+    with contextlib.suppress(urllib.error.URLError, OSError, ValueError):
+        _http_json(
+            "POST",
+            f"{_base_url(info)}/api/shutdown",
+            token=info["token"],
+            timeout=1.5,
+        )
+
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline and _is_pid_alive(pid):
+        time.sleep(0.05)
+
+    if _is_pid_alive(pid):
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGTERM)
+        term_deadline = time.monotonic() + 1.5
+        while time.monotonic() < term_deadline and _is_pid_alive(pid):
+            time.sleep(0.05)
+
+    with contextlib.suppress(OSError):
+        _daemon_json_path().unlink()
+
+    print("status: stopped")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="spotter",
+        description="Local visual review loop for agent-generated HTML artifacts.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    open_p = subparsers.add_parser("open", help="Open an HTML artifact in the Spotter review shell")
+    open_p.add_argument("file", help="Path to the HTML file")
+    open_p.add_argument("--no-browser", action="store_true", help="Do not launch a browser tab")
+    open_p.add_argument("--force-open", action="store_true", help="Open a new tab even if one is active")
+    open_p.set_defaults(func=_cmd_open)
+
+    poll_p = subparsers.add_parser("poll", help="Wait for user feedback on an HTML artifact")
+    poll_p.add_argument("file", help="Path to the HTML file")
+    poll_p.add_argument(
+        "--timeout",
+        type=float,
+        default=75.0,
+        help="Long-poll timeout in seconds (default: 75; 0 = wait indefinitely)",
+    )
+    poll_p.add_argument("--json", action="store_true", help="Output raw JSON response")
+    poll_p.set_defaults(func=_cmd_poll)
+
+    say_p = subparsers.add_parser("say", help="Send a short status message to the review sidebar")
+    say_p.add_argument("file", help="Path to the HTML file")
+    say_p.add_argument("message", help="Status message to display")
+    say_p.set_defaults(func=_cmd_say)
+
+    stop_p = subparsers.add_parser("stop", help="Stop the background Spotter daemon")
+    stop_p.set_defaults(func=_cmd_stop)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except BrokenPipeError:
+        return 0
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
