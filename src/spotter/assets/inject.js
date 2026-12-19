@@ -454,6 +454,115 @@
     }
   });
 
+  const interactedGroups = new Set();
+  const interactedInputs = new Set();
+
+  function isExplicitSpotterChoice(input) {
+    return input.hasAttribute("data-spotter-choice") || Boolean(input.closest("[data-spotter-choice]"));
+  }
+
+  function extractChoiceLabel(input) {
+    if (input.dataset && input.dataset.spotterLabel) {
+      return normalizeText(input.dataset.spotterLabel, 120);
+    }
+    const aria = input.getAttribute("aria-label");
+    if (aria) {
+      return normalizeText(aria, 120);
+    }
+    let labelEl = null;
+    if (input.id) {
+      try {
+        labelEl = document.querySelector('label[for="' + CSS.escape(input.id) + '"]');
+      } catch (_) {
+        labelEl = null;
+      }
+    }
+    if (!labelEl) {
+      labelEl = input.closest("label");
+    }
+    if (labelEl) {
+      const heading = labelEl.querySelector("h2, h3, h4, strong");
+      if (heading) {
+        const headingText = normalizeText(heading.innerText || heading.textContent, 120);
+        if (headingText) return headingText;
+      }
+      const fullText = normalizeText(labelEl.innerText || labelEl.textContent, 120);
+      if (fullText) return fullText;
+    }
+    const val = (input.value || "").trim();
+    if (val && val.toLowerCase() !== "on") {
+      return normalizeText(val, 120);
+    }
+    return input.name || "option";
+  }
+
+  function extractChoiceQuestion(input) {
+    if (input.dataset && input.dataset.spotterQuestion) {
+      return normalizeText(input.dataset.spotterQuestion, 120);
+    }
+    const holder = input.closest("[data-spotter-question]");
+    if (holder) {
+      const q = holder.getAttribute("data-spotter-question");
+      if (q) return normalizeText(q, 120);
+    }
+    const heading = findNearestHeading(input);
+    if (heading) return heading;
+    return input.name || "";
+  }
+
+  function collectChoices() {
+    const inputs = Array.from(document.querySelectorAll('input[type="radio"], input[type="checkbox"]'));
+    const out = [];
+    for (let i = 0; i < inputs.length; i += 1) {
+      const input = inputs[i];
+      if (host.contains(input)) continue;
+      if (input.hasAttribute("data-spotter-ignore") || input.closest("[data-spotter-ignore]")) continue;
+      if (!input.checked) continue;
+      const shouldInclude =
+        isExplicitSpotterChoice(input) ||
+        interactedInputs.has(input) ||
+        Boolean(input.name && interactedGroups.has(input.name));
+      if (!shouldInclude) continue;
+
+      const group = input.name || "";
+      const question = extractChoiceQuestion(input);
+      const label = extractChoiceLabel(input);
+      const value = input.value || "";
+      const key = input.type === "radio" && group
+        ? "radio:" + group + ":" + question
+        : "item:" + (input.id || (group + ":" + i + ":" + label));
+      out.push({ key, group, question, label, value });
+    }
+    return out;
+  }
+
+  function emitChoices(changedInput) {
+    const changedKey = changedInput && changedInput.type === "radio" && changedInput.name
+      ? "radio:" + changedInput.name + ":" + extractChoiceQuestion(changedInput)
+      : null;
+    postToShell({
+      type: "spotter:choices",
+      choices: collectChoices(),
+      changedGroup: changedInput && changedInput.name ? changedInput.name : null,
+      changedKey
+    });
+  }
+
+  document.addEventListener("change", (ev) => {
+    const target = ev.target;
+    if (!target || target.tagName !== "INPUT") return;
+    if (target.type !== "radio" && target.type !== "checkbox") return;
+    if (host.contains(target)) return;
+    if (target.hasAttribute("data-spotter-ignore") || target.closest("[data-spotter-ignore]")) return;
+
+    interactedInputs.add(target);
+    if (target.name) {
+      interactedGroups.add(target.name);
+    }
+    emitChoices(target);
+  }, true);
+
   applyLang();
   postToShell({ type: "spotter:ready" });
+  emitChoices(null);
 })();

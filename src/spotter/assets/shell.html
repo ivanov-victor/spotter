@@ -506,6 +506,103 @@
       color: #86efac;
       min-height: 16px;
     }
+
+    button.js-none {
+      color: var(--text-muted);
+      background: var(--bg-card);
+      border-color: var(--border);
+      opacity: 0.72;
+    }
+
+    button.js-blocked {
+      background: var(--amber-bg);
+      border-color: rgba(245, 158, 11, 0.55);
+      color: #fcd34d;
+      font-weight: 600;
+    }
+
+    button.js-blocked:hover:not(:disabled) {
+      background: rgba(245, 158, 11, 0.24);
+      border-color: var(--amber);
+    }
+
+    button.js-on {
+      background: var(--green-bg);
+      border-color: rgba(34, 197, 94, 0.55);
+      color: #86efac;
+      font-weight: 600;
+    }
+
+    button.js-on:hover:not(:disabled) {
+      background: rgba(34, 197, 94, 0.24);
+      border-color: var(--green);
+    }
+
+    .choices-section {
+      padding: 8px 12px 10px;
+      border-bottom: 1px solid var(--border);
+      display: none;
+    }
+
+    .choices-section.visible {
+      display: block;
+    }
+
+    .choices-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+    }
+
+    .choices-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      max-height: 140px;
+      overflow-y: auto;
+    }
+
+    .choice-chip {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+      background: rgba(91, 140, 255, 0.12);
+      border: 1px solid rgba(91, 140, 255, 0.4);
+      border-radius: 6px;
+      padding: 5px 7px;
+      font-size: 12px;
+    }
+
+    .choice-chip-text {
+      min-width: 0;
+      word-break: break-word;
+    }
+
+    .choice-chip-q {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      display: block;
+    }
+
+    .choice-chip-l {
+      color: #dbeafe;
+      font-weight: 600;
+    }
+
+    @keyframes spotter-pulse-ring {
+      0% { box-shadow: inset 0 0 0 2px rgba(91, 140, 255, 0.9), 0 0 0 0 rgba(91, 140, 255, 0.45); background-color: rgba(91, 140, 255, 0.16); }
+      70% { box-shadow: inset 0 0 0 2px rgba(91, 140, 255, 0.55), 0 0 0 5px rgba(91, 140, 255, 0); background-color: rgba(91, 140, 255, 0.08); }
+      100% { box-shadow: none; }
+    }
+
+    .pulse-highlight {
+      animation: spotter-pulse-ring 1.35s ease-out;
+    }
   </style>
 </head>
 <body>
@@ -516,6 +613,7 @@
         <span id="fileName" class="file-pill"></span>
       </div>
       <div class="topbar-actions">
+        <button id="jsToggleBtn" type="button"></button>
         <button id="inspectBtn" type="button"></button>
         <button id="reloadBtn" type="button"></button>
         <button id="langBtn" type="button"></button>
@@ -538,6 +636,14 @@
             <span id="activityCount" class="count-pill">0</span>
           </button>
           <div id="activityBody" class="activity-body collapsed"></div>
+        </div>
+
+        <div id="choicesSection" class="choices-section">
+          <div class="choices-head">
+            <span id="choicesTitle"></span>
+            <span id="choicesCount" class="count-pill">0</span>
+          </div>
+          <div id="choicesList" class="choices-list"></div>
         </div>
 
         <div class="drafts-header">
@@ -589,8 +695,17 @@
           sentApproved: "Approved",
           sentToast: "Feedback sent to agent.",
           approvedToast: "Artifact approved. Review complete.",
-          errorEmpty: "Add at least one annotation or general comment.",
-          annotationsShort: "notes"
+          errorEmpty: "Add at least one annotation, choice, or general comment.",
+          annotationsShort: "notes",
+          choicesTitle: "Selected",
+          choicesShort: "choices",
+          jsNone: "JS: none",
+          jsNoneTip: "This HTML artifact contains no scripts.",
+          jsBlocked: "⚠ JS blocked ({n}) · Allow",
+          jsBlockedTip: "Artifact scripts are blocked by Strict CSP. Click to allow local JS only (network stays blocked).",
+          jsLocalOn: "JS: Local ON (no net)",
+          jsLocalOnTip: "Local artifact JS is enabled without network access. Click to return to Strict mode.",
+          choiceSelectedToast: "Option added to Selected — add an optional comment or click Send / Approve."
         },
         ru: {
           inspect: "Инспектор [I]",
@@ -615,8 +730,17 @@
           sentApproved: "Одобрено",
           sentToast: "Правки отправлены агенту.",
           approvedToast: "Артефакт одобрен. Ревью завершено.",
-          errorEmpty: "Добавьте хотя бы одну заметку или общий комментарий.",
-          annotationsShort: "заметок"
+          errorEmpty: "Добавьте заметку, выберите вариант или напишите комментарий.",
+          annotationsShort: "заметок",
+          choicesTitle: "Выбрано",
+          choicesShort: "выборов",
+          jsNone: "JS: нет",
+          jsNoneTip: "В этом HTML-файле нет скриптов.",
+          jsBlocked: "⚠ JS блок ({n}) · Вкл",
+          jsBlockedTip: "Скрипты заблокированы Strict CSP. Нажмите, чтобы разрешить только локальный JS (сеть останется закрытой).",
+          jsLocalOn: "JS: локальный ВКЛ",
+          jsLocalOnTip: "Локальный JS включён без доступа к сети. Нажмите, чтобы вернуть Strict-режим.",
+          choiceSelectedToast: "Вариант добавлен в «Выбрано» — можно дописать комментарий или нажать «Отправить» / «Одобрить»."
         }
       };
 
@@ -624,6 +748,10 @@
       let pickerEnabled = false;
       let savedScrollY = 0;
       let activityCollapsed = true;
+      let allowLocalJs = Boolean(boot.allowLocalJs);
+      let scriptCount = Number(boot.scriptCount || 0);
+      let rawChoices = [];
+      let dismissedChoiceKeys = new Set();
       let drafts = [];
       let editingId = null;
       let agentStatus = boot.initialStatus || "offline";
@@ -632,6 +760,7 @@
 
       const iframe = document.getElementById("artifact");
       const fileNameEl = document.getElementById("fileName");
+      const jsToggleBtn = document.getElementById("jsToggleBtn");
       const inspectBtn = document.getElementById("inspectBtn");
       const reloadBtn = document.getElementById("reloadBtn");
       const langBtn = document.getElementById("langBtn");
@@ -641,6 +770,10 @@
       const activityTitle = document.getElementById("activityTitle");
       const activityCount = document.getElementById("activityCount");
       const activityBody = document.getElementById("activityBody");
+      const choicesSection = document.getElementById("choicesSection");
+      const choicesTitle = document.getElementById("choicesTitle");
+      const choicesCount = document.getElementById("choicesCount");
+      const choicesList = document.getElementById("choicesList");
       const draftsTitle = document.getElementById("draftsTitle");
       const draftsCount = document.getElementById("draftsCount");
       const draftsList = document.getElementById("draftsList");
@@ -648,6 +781,7 @@
       const sendBtn = document.getElementById("sendBtn");
       const approveBtn = document.getElementById("approveBtn");
       const toastEl = document.getElementById("toast");
+      const composerEl = document.querySelector(".composer");
 
       fileNameEl.textContent = boot.fileName;
       fileNameEl.title = boot.filePath;
@@ -704,7 +838,8 @@
           ts: b.ts || 0,
           kind: b.kind,
           general_message: b.general_message,
-          count: (b.annotations || []).length
+          count: (b.annotations || []).length,
+          choiceCount: (b.choices || []).length
         }));
         items.sort((a, b) => a.ts - b.ts);
 
@@ -735,6 +870,7 @@
           } else {
             const parts = [];
             if (item.general_message) parts.push(item.general_message);
+            if (item.choiceCount > 0) parts.push(item.choiceCount + " " + t("choicesShort"));
             if (item.count > 0) parts.push(item.count + " " + t("annotationsShort"));
             body.textContent = parts.join(" · ") || "—";
           }
@@ -883,7 +1019,68 @@
         });
       }
 
+      function getActiveChoices() {
+        return rawChoices.filter((c) => c && c.label && !dismissedChoiceKeys.has(c.key));
+      }
+
+      function renderChoices() {
+        const active = getActiveChoices();
+        choicesTitle.textContent = t("choicesTitle");
+        choicesCount.textContent = String(active.length);
+        choicesSection.classList.toggle("visible", active.length > 0);
+        choicesList.innerHTML = "";
+        active.forEach((choice) => {
+          const chip = document.createElement("div");
+          chip.className = "choice-chip";
+
+          const textWrap = document.createElement("div");
+          textWrap.className = "choice-chip-text";
+          if (choice.question) {
+            const q = document.createElement("span");
+            q.className = "choice-chip-q";
+            q.textContent = choice.question;
+            textWrap.appendChild(q);
+          }
+          const l = document.createElement("span");
+          l.className = "choice-chip-l";
+          l.textContent = choice.label;
+          textWrap.appendChild(l);
+
+          const removeBtn = document.createElement("button");
+          removeBtn.type = "button";
+          removeBtn.className = "icon-btn delete";
+          removeBtn.textContent = "×";
+          removeBtn.addEventListener("click", () => {
+            dismissedChoiceKeys.add(choice.key);
+            renderChoices();
+          });
+
+          chip.append(textWrap, removeBtn);
+          choicesList.appendChild(chip);
+        });
+      }
+
+      function renderJsToggle() {
+        if (allowLocalJs) {
+          jsToggleBtn.className = "js-on";
+          jsToggleBtn.disabled = false;
+          jsToggleBtn.textContent = t("jsLocalOn");
+          jsToggleBtn.title = t("jsLocalOnTip");
+        } else if (scriptCount > 0) {
+          jsToggleBtn.className = "js-blocked";
+          jsToggleBtn.disabled = false;
+          jsToggleBtn.textContent = t("jsBlocked").replace("{n}", String(scriptCount));
+          jsToggleBtn.title = t("jsBlockedTip");
+        } else {
+          jsToggleBtn.className = "js-none";
+          jsToggleBtn.disabled = true;
+          jsToggleBtn.textContent = t("jsNone");
+          jsToggleBtn.title = t("jsNoneTip");
+        }
+      }
+
       function renderTexts() {
+        renderJsToggle();
         inspectBtn.textContent = t("inspect");
         inspectBtn.classList.toggle("active", pickerEnabled);
         reloadBtn.textContent = t("reload");
@@ -893,6 +1090,7 @@
         approveBtn.textContent = t("approve");
         renderStatus();
         renderActivity();
+        renderChoices();
         renderDrafts();
       }
 
@@ -924,7 +1122,8 @@
 
       async function handleSend() {
         const general_message = generalInput.value.trim();
-        if (!general_message && drafts.length === 0) {
+        const activeChoices = getActiveChoices();
+        if (!general_message && drafts.length === 0 && activeChoices.length === 0) {
           showToast(t("errorEmpty"), true);
           return;
         }
@@ -935,13 +1134,21 @@
             general_message,
             annotations: drafts.map(({ kind, quote, heading, selector, html_snippet, comment }) => ({
               kind, quote, heading, selector, html_snippet, comment
+            })),
+            choices: activeChoices.map(({ question, label, value, group }) => ({
+              question: question || "",
+              label,
+              value: value || "",
+              group: group || ""
             }))
           };
           const res = await apiPost("feedback", payload);
           drafts = [];
           editingId = null;
           generalInput.value = "";
+          activeChoices.forEach((c) => dismissedChoiceKeys.add(c.key));
           if (res.batch) sentHistory.push(res.batch);
+          renderChoices();
           renderDrafts();
           renderActivity();
           syncPins();
@@ -955,6 +1162,7 @@
       }
 
       async function handleApprove() {
+        const activeChoices = getActiveChoices();
         sendBtn.disabled = true;
         approveBtn.disabled = true;
         try {
@@ -962,13 +1170,21 @@
             message: generalInput.value.trim(),
             annotations: drafts.map(({ kind, quote, heading, selector, html_snippet, comment }) => ({
               kind, quote, heading, selector, html_snippet, comment
+            })),
+            choices: activeChoices.map(({ question, label, value, group }) => ({
+              question: question || "",
+              label,
+              value: value || "",
+              group: group || ""
             }))
           };
           const res = await apiPost("approve", payload);
           drafts = [];
           editingId = null;
           generalInput.value = "";
+          activeChoices.forEach((c) => dismissedChoiceKeys.add(c.key));
           if (res.batch) sentHistory.push(res.batch);
+          renderChoices();
           renderDrafts();
           renderActivity();
           syncPins();
@@ -981,6 +1197,22 @@
         }
       }
 
+      async function handleToggleJs() {
+        if (!allowLocalJs && scriptCount <= 0) return;
+        jsToggleBtn.disabled = true;
+        try {
+          const res = await apiPost("settings", { allow_local_js: !allowLocalJs });
+          allowLocalJs = Boolean(res.allow_local_js);
+          if (typeof res.script_count === "number") scriptCount = res.script_count;
+          renderJsToggle();
+          reloadIframe();
+        } catch (err) {
+          showToast(String(err), true);
+          renderJsToggle();
+        }
+      }
+
+      jsToggleBtn.addEventListener("click", handleToggleJs);
       inspectBtn.addEventListener("click", () => setPicker(!pickerEnabled));
       reloadBtn.addEventListener("click", reloadIframe);
       langBtn.addEventListener("click", () => {
@@ -1039,6 +1271,30 @@
           drafts.push(item);
           renderDrafts();
           syncPins();
+        } else if (msg.type === "spotter:choices" && Array.isArray(msg.choices)) {
+          rawChoices = msg.choices;
+          const userChanged = Boolean(msg.changedKey || msg.changedGroup);
+          if (msg.changedKey) {
+            dismissedChoiceKeys.delete(msg.changedKey);
+          }
+          if (msg.changedGroup) {
+            for (const c of rawChoices) {
+              if (c && c.group === msg.changedGroup) {
+                dismissedChoiceKeys.delete(c.key);
+              }
+            }
+          }
+          renderChoices();
+          if (userChanged) {
+            [choicesSection, composerEl].forEach((el) => {
+              if (!el) return;
+              el.classList.remove("pulse-highlight");
+              void el.offsetWidth;
+              el.classList.add("pulse-highlight");
+              setTimeout(() => el.classList.remove("pulse-highlight"), 1400);
+            });
+            showToast(t("choiceSelectedToast"), false);
+          }
         } else if (msg.type === "spotter:focus_annotation" && msg.id) {
           const card = draftsList.querySelector('[data-id="' + CSS.escape(msg.id) + '"]');
           if (card) {
@@ -1050,8 +1306,22 @@
       });
 
       const es = new EventSource("/events/" + boot.sessionId + "?token=" + encodeURIComponent(boot.token));
-      es.addEventListener("reload", () => {
+      es.addEventListener("reload", (ev) => {
+        try {
+          const data = JSON.parse(ev.data);
+          if (data && typeof data.script_count === "number") scriptCount = data.script_count;
+          if (data && typeof data.allow_local_js === "boolean") allowLocalJs = data.allow_local_js;
+          renderJsToggle();
+        } catch (_) {}
         reloadIframe();
+      });
+      es.addEventListener("settings", (ev) => {
+        try {
+          const data = JSON.parse(ev.data);
+          if (data && typeof data.script_count === "number") scriptCount = data.script_count;
+          if (data && typeof data.allow_local_js === "boolean") allowLocalJs = data.allow_local_js;
+          renderJsToggle();
+        } catch (_) {}
       });
       es.addEventListener("agent_status", (ev) => {
         try {

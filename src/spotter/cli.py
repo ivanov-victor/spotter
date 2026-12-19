@@ -191,6 +191,22 @@ def _format_annotations_lines(annotations: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+def _format_choices_lines(choices: list[dict[str, Any]]) -> list[str]:
+    if not choices:
+        return []
+    lines = [f"Selected choices ({len(choices)}):"]
+    for item in choices:
+        question = (item.get("question") or "").strip()
+        label = (item.get("label") or "").strip()
+        value = (item.get("value") or "").strip()
+        prefix = f"[{question}] " if question else ""
+        suffix = ""
+        if value and value.lower() != "on" and value != label:
+            suffix = f" (value: {value})"
+        lines.append(f"- {prefix}{label}{suffix}")
+    return lines
+
+
 def _format_poll_output(data: dict[str, Any], file_path: Path) -> str:
     status = data.get("status", "waiting")
     abs_file = data.get("file") or str(file_path)
@@ -217,10 +233,14 @@ def _format_poll_output(data: dict[str, Any], file_path: Path) -> str:
 
     lines = [f"status: {status}", f"file: {abs_file}"]
     general_message = (data.get("general_message") or "").strip()
+    choices = data.get("choices") or []
     annotations = data.get("annotations") or []
 
     if general_message:
         lines.extend(["", "General message:", general_message])
+    if choices:
+        lines.append("")
+        lines.extend(_format_choices_lines(choices))
     if annotations:
         lines.append("")
         lines.extend(_format_annotations_lines(annotations))

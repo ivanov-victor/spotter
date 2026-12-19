@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -313,8 +314,12 @@ def test_security_assets_say_and_file_watcher(isolated_env) -> None:
 
     raw_resp = httpx.get(f"{base}/raw/{sid}/", timeout=5.0)
     assert raw_resp.status_code == 200
-    assert "connect-src 'none'" in raw_resp.headers["content-security-policy"]
-    assert "<script data-spotter-injected>" in raw_resp.text
+    csp = raw_resp.headers["content-security-policy"]
+    assert "default-src 'none'" in csp
+    assert "connect-src 'none'" in csp
+    assert "base-uri 'none'" in csp
+    assert "script-src 'nonce-" in csp
+    assert "<script data-spotter-injected nonce=" in raw_resp.text
     assert html.read_text(encoding="utf-8") == original_html
 
     # Sibling static asset allowed; dotfile, non-static, traversal blocked
@@ -352,3 +357,162 @@ def test_security_assets_say_and_file_watcher(isolated_env) -> None:
     assert "event: agent_message" in joined
     assert "Updated section 1" in joined
     assert "event: reload" in joined
+
+
+def test_strict_csp_nonce_and_js_toggle(isolated_env) -> None:
+    tmp_path, spotter_home, env = isolated_env
+    html = tmp_path / "with_js.html"
+    html.write_text(
+        "<html><body><code>&lt;script&gt;not real&lt;/script&gt;</code>"
+        "<script>window.demo = 1;</script></body></html>",
+        encoding="utf-8",
+    )
+
+    assert _run_cli(["open", str(html), "--no-browser"], env).returncode == 0
+    info = _read_daemon_info(spotter_home)
+    sid = _session_id(html)
+    base = f"http://{info['host']}:{info['port']}"
+    headers = {"X-Spotter-Token": info["token"]}
+
+    view_resp = httpx.get(f"{base}/view/{sid}", timeout=5.0)
+    assert view_resp.status_code == 200
+    assert '"scriptCount": 1' in view_resp.text
+    assert '"allowLocalJs": false' in view_resp.text
+
+    # Strict CSP uses unique per-request nonce matching injected script tag.
+    r1 = httpx.get(f"{base}/raw/{sid}/", timeout=5.0)
+    r2 = httpx.get(f"{base}/raw/{sid}/", timeout=5.0)
+    csp1 = r1.headers["content-security-policy"]
+    csp2 = r2.headers["content-security-policy"]
+    m1 = re.search(r"script-src 'nonce-([^']+)'", csp1)
+    m2 = re.search(r"script-src 'nonce-([^']+)'", csp2)
+    assert m1 and m2
+    assert m1.group(1) != m2.group(1)
+    assert f"img-src http://127.0.0.1:{info['port']}" in csp1
+    assert "'unsafe-inline'" not in csp1.split("script-src", 1)[1]
+    assert f'<script data-spotter-injected nonce="{m1.group(1)}">' in r1.text
+
+    # /settings enforces auth & Origin checks
+    assert httpx.post(f"{base}/api/sessions/{sid}/settings", json={"allow_local_js": True}).status_code == 401
+    assert (
+        httpx.post(
+            f"{base}/api/sessions/{sid}/settings",
+            headers={**headers, "Origin": "null"},
+            json={"allow_local_js": True},
+        ).status_code
+        == 403
+    )
+
+    # Enabling local JS keeps network blocked (default-src 'none', connect-src 'none').
+    on_res = httpx.post(
+        f"{base}/api/sessions/{sid}/settings",
+        headers=headers,
+        json={"allow_local_js": True},
+        timeout=5.0,
+    )
+    assert on_res.status_code == 200
+    assert on_res.json()["allow_local_js"] is True
+    assert on_res.json()["script_count"] == 1
+
+    raw_on = httpx.get(f"{base}/raw/{sid}/", timeout=5.0)
+    csp_on = raw_on.headers["content-security-policy"]
+    assert "default-src 'none'" in csp_on
+    assert "connect-src 'none'" in csp_on
+    assert f"script-src http://127.0.0.1:{info['port']} http://localhost:{info['port']} 'unsafe-inline'" in csp_on
+    assert "'nonce-" not in csp_on
+    assert "<script data-spotter-injected>" in raw_on.text
+
+    # Toggling back to Strict restores nonce CSP.
+    off_res = httpx.post(
+        f"{base}/api/sessions/{sid}/settings",
+        headers=headers,
+        json={"allow_local_js": False},
+        timeout=5.0,
+    )
+    assert off_res.status_code == 200
+    raw_off = httpx.get(f"{base}/raw/{sid}/", timeout=5.0)
+    assert "script-src 'nonce-" in raw_off.headers["content-security-policy"]
+
+
+def test_choices_roundtrip_and_approve(isolated_env) -> None:
+    tmp_path, spotter_home, env = isolated_env
+    html = tmp_path / "choices.html"
+    html.write_text("<html><body><h1>Pick</h1></body></html>", encoding="utf-8")
+
+    assert _run_cli(["open", str(html), "--no-browser"], env).returncode == 0
+    info = _read_daemon_info(spotter_home)
+    sid = _session_id(html)
+    base = f"http://{info['host']}:{info['port']}"
+    headers = {"X-Spotter-Token": info["token"]}
+
+    # Feedback with choices ONLY (no general_message, no annotations) is valid.
+    r1 = httpx.post(
+        f"{base}/api/sessions/{sid}/feedback",
+        headers=headers,
+        json={
+            "general_message": "",
+            "annotations": [],
+            "choices": [
+                {
+                    "question": "Security mode",
+                    "label": "Variant 1: Strict + JS toggle",
+                    "value": "v1",
+                    "group": "sec-mode",
+                }
+            ],
+        },
+        timeout=5.0,
+    )
+    assert r1.status_code == 200
+
+    # Second batch updates same radio group -> merged keeps latest pick.
+    r2 = httpx.post(
+        f"{base}/api/sessions/{sid}/feedback",
+        headers=headers,
+        json={
+            "general_message": "",
+            "annotations": [],
+            "choices": [
+                {
+                    "question": "Security mode",
+                    "label": "Variant 2: Strict forever",
+                    "value": "v2",
+                    "group": "sec-mode",
+                }
+            ],
+        },
+        timeout=5.0,
+    )
+    assert r2.status_code == 200
+
+    poll_res = _run_cli(["poll", str(html), "--timeout", "2"], env)
+    assert poll_res.returncode == 0
+    assert "status: feedback" in poll_res.stdout
+    assert "Selected choices (1):" in poll_res.stdout
+    assert "[Security mode] Variant 2: Strict forever (value: v2)" in poll_res.stdout
+
+    # Approve with choice included.
+    r_app = httpx.post(
+        f"{base}/api/sessions/{sid}/approve",
+        headers=headers,
+        json={
+            "message": "",
+            "annotations": [],
+            "choices": [
+                {
+                    "question": "Security mode",
+                    "label": "Variant 1: Strict + JS toggle",
+                    "value": "on",
+                    "group": "sec-mode",
+                }
+            ],
+        },
+        timeout=5.0,
+    )
+    assert r_app.status_code == 200
+    app_poll = _run_cli(["poll", str(html), "--timeout", "2"], env)
+    assert app_poll.returncode == 0
+    assert "status: approved" in app_poll.stdout
+    assert "Selected choices (1):" in app_poll.stdout
+    assert "[Security mode] Variant 1: Strict + JS toggle" in app_poll.stdout
+    assert "(value: on)" not in app_poll.stdout

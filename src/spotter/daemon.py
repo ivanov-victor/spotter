@@ -16,6 +16,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,7 @@ from spotter.models import (
     PollEvent,
     SayRequest,
     SentBatch,
+    SessionSettingsRequest,
     SessionState,
 )
 
@@ -82,10 +84,91 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-def _inject_script_into_html(html_text: str, script_js: str) -> str:
+class _ArtifactScriptCounter(HTMLParser):
+    """Count executable script tags, inline event handlers, and javascript: URLs."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.count = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._inspect(tag, attrs)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._inspect(tag, attrs)
+
+    def _inspect(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "script":
+            self.count += 1
+        for name, value in attrs:
+            lower_name = name.lower()
+            if lower_name.startswith("on"):
+                self.count += 1
+            elif lower_name in ("href", "src", "action") and value:
+                if value.strip().lower().startswith("javascript:"):
+                    self.count += 1
+
+
+def count_artifact_scripts(html_text: str) -> int:
+    """Count scripts/inline handlers in an HTML artifact without false positives in text."""
+    parser = _ArtifactScriptCounter()
+    with contextlib.suppress(Exception):
+        parser.feed(html_text)
+        parser.close()
+    return parser.count
+
+
+def _build_artifact_csp(port: int, *, allow_local_js: bool, nonce: str | None) -> str:
+    """Build local-only CSP for sandboxed iframe (explicit loopback origins, not 'self')."""
+    local_origins = f"http://127.0.0.1:{port} http://localhost:{port}"
+    if allow_local_js:
+        script_src = f"script-src {local_origins} 'unsafe-inline'"
+    else:
+        script_src = f"script-src 'nonce-{nonce}'"
+    return (
+        "default-src 'none'; "
+        f"style-src {local_origins} 'unsafe-inline'; "
+        f"img-src {local_origins} data:; "
+        f"font-src {local_origins} data:; "
+        "connect-src 'none'; "
+        "form-action 'none'; "
+        "base-uri 'none'; "
+        "object-src 'none'; "
+        f"frame-ancestors {local_origins}; "
+        f"{script_src};"
+    )
+
+
+def _merge_choices(events: list[PollEvent]) -> list[dict[str, Any]]:
+    """Merge selected choices across events, keeping latest pick per radio group."""
+    merged: list[dict[str, Any]] = []
+    index_by_key: dict[tuple[str, ...], int] = {}
+    for ev in events:
+        for choice in ev.choices:
+            group = (choice.get("group") or "").strip()
+            question = (choice.get("question") or "").strip()
+            label = (choice.get("label") or "").strip()
+            value = (choice.get("value") or "").strip()
+            if not label:
+                continue
+            key: tuple[str, ...]
+            if group:
+                key = ("group", group, question)
+            else:
+                key = ("item", question, label, value)
+            if key in index_by_key:
+                merged[index_by_key[key]] = choice
+            else:
+                index_by_key[key] = len(merged)
+                merged.append(choice)
+    return merged
+
+
+def _inject_script_into_html(html_text: str, script_js: str, *, nonce: str | None = None) -> str:
     """Inline inject.js into HTML before the last </body> tag or at EOF."""
     safe_js = script_js.replace("</script", "<\\/script")
-    tag = f"<script data-spotter-injected>\n{safe_js}\n</script>"
+    nonce_attr = f' nonce="{nonce}"' if nonce else ""
+    tag = f"<script data-spotter-injected{nonce_attr}>\n{safe_js}\n</script>"
     matches = list(_BODY_CLOSE_RE.finditer(html_text))
     if matches:
         last_match = matches[-1]
@@ -162,6 +245,13 @@ def create_app(
     def broadcast_status(session: SessionState) -> None:
         _broadcast(session, "agent_status", {"status": session.agent_status()})
 
+    def _read_script_count(session: SessionState) -> int:
+        try:
+            text = session.file_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return 0
+        return count_artifact_scripts(text)
+
     def drain_pending_events(session: SessionState) -> dict[str, Any] | None:
         """Drain queued events, merging consecutive feedback batches cleanly."""
         if not session.pending_events:
@@ -180,12 +270,14 @@ def create_app(
             combined_events = [ev for ev in events if ev.event_type in ("feedback", "approved")]
             messages = [ev.general_message.strip() for ev in combined_events if ev.general_message.strip()]
             annotations = [ann for ev in combined_events for ann in ev.annotations]
+            choices = _merge_choices(combined_events)
             session.last_feedback_delivered_at = time.time()
             return {
                 "status": "approved",
                 "file": str(session.file_path),
                 "general_message": "\n\n".join(messages),
                 "annotations": annotations,
+                "choices": choices,
             }
 
         if feedback_events:
@@ -195,12 +287,14 @@ def create_app(
                 session.event_signal.set()
             messages = [ev.general_message.strip() for ev in feedback_events if ev.general_message.strip()]
             annotations = [ann for ev in feedback_events for ann in ev.annotations]
+            choices = _merge_choices(feedback_events)
             session.last_feedback_delivered_at = time.time()
             return {
                 "status": "feedback",
                 "file": str(session.file_path),
                 "general_message": "\n\n".join(messages),
                 "annotations": annotations,
+                "choices": choices,
             }
 
         if closed_events:
@@ -232,7 +326,15 @@ def create_app(
                 ):
                     session.last_mtime_ns = stat_result.st_mtime_ns
                     session.last_size = stat_result.st_size
-                    _broadcast(session, "reload", {"ts": time.time()})
+                    _broadcast(
+                        session,
+                        "reload",
+                        {
+                            "ts": time.time(),
+                            "script_count": _read_script_count(session),
+                            "allow_local_js": session.allow_local_js,
+                        },
+                    )
                 elif session.last_mtime_ns is None:
                     session.last_mtime_ns = stat_result.st_mtime_ns
                     session.last_size = stat_result.st_size
@@ -316,6 +418,8 @@ def create_app(
             "filePath": str(session.file_path),
             "token": token,
             "initialStatus": session.agent_status(),
+            "allowLocalJs": session.allow_local_js,
+            "scriptCount": _read_script_count(session),
             "agentMessages": [asdict(m) for m in session.agent_messages],
             "sentHistory": [asdict(b) for b in session.sent_history],
         }
@@ -337,13 +441,13 @@ def create_app(
 
         html_text = session.file_path.read_text(encoding="utf-8", errors="replace")
         inject_js = (ASSETS_DIR / "inject.js").read_text(encoding="utf-8")
-        rendered = _inject_script_into_html(html_text, inject_js)
+        nonce = None if session.allow_local_js else secrets.token_urlsafe(16)
+        rendered = _inject_script_into_html(html_text, inject_js, nonce=nonce)
+        csp = _build_artifact_csp(port, allow_local_js=session.allow_local_js, nonce=nonce)
         return HTMLResponse(
             content=rendered,
             headers={
-                "Content-Security-Policy": (
-                    "connect-src 'none'; form-action 'none'; frame-ancestors 'self';"
-                ),
+                "Content-Security-Policy": csp,
                 "Cache-Control": "no-store",
             },
         )
@@ -407,6 +511,13 @@ def create_app(
         async def event_generator() -> AsyncIterator[str]:
             try:
                 yield _format_sse("agent_status", {"status": session.agent_status()})
+                yield _format_sse(
+                    "settings",
+                    {
+                        "allow_local_js": session.allow_local_js,
+                        "script_count": _read_script_count(session),
+                    },
+                )
                 while True:
                     if await request.is_disconnected():
                         break
@@ -432,18 +543,32 @@ def create_app(
             },
         )
 
+    @app.post("/api/sessions/{session_id}/settings", dependencies=[Depends(verify_api_auth)])
+    async def update_settings(session_id: str, req: SessionSettingsRequest) -> dict[str, Any]:
+        session = get_session_or_404(session_id)
+        session.allow_local_js = bool(req.allow_local_js)
+        script_count = _read_script_count(session)
+        payload = {
+            "allow_local_js": session.allow_local_js,
+            "script_count": script_count,
+        }
+        _broadcast(session, "settings", payload)
+        return {"ok": True, **payload}
+
     @app.post("/api/sessions/{session_id}/feedback", dependencies=[Depends(verify_api_auth)])
     async def submit_feedback(session_id: str, req: FeedbackRequest) -> dict[str, Any]:
         session = get_session_or_404(session_id)
         general_message = req.general_message.strip()
         annotations = [item.model_dump() for item in req.annotations]
-        if not general_message and not annotations:
+        choices = [item.model_dump() for item in req.choices]
+        if not general_message and not annotations and not choices:
             raise HTTPException(status_code=400, detail="Empty feedback batch")
 
         batch = SentBatch(
             kind="feedback",
             general_message=general_message,
             annotations=annotations,
+            choices=choices,
         )
         session.sent_history.append(batch)
         session.pending_events.append(
@@ -451,6 +576,7 @@ def create_app(
                 event_type="feedback",
                 general_message=general_message,
                 annotations=annotations,
+                choices=choices,
             )
         )
         session.event_signal.set()
@@ -461,11 +587,13 @@ def create_app(
         session = get_session_or_404(session_id)
         message = req.message.strip()
         annotations = [item.model_dump() for item in req.annotations]
+        choices = [item.model_dump() for item in req.choices]
 
         batch = SentBatch(
             kind="approved",
             general_message=message,
             annotations=annotations,
+            choices=choices,
         )
         session.sent_history.append(batch)
         session.pending_events.append(
@@ -473,6 +601,7 @@ def create_app(
                 event_type="approved",
                 general_message=message,
                 annotations=annotations,
+                choices=choices,
             )
         )
         session.event_signal.set()

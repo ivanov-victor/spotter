@@ -29,11 +29,27 @@ class AnnotationItem(BaseModel):
     comment: str
 
 
+class ChoiceItem(BaseModel):
+    """Single selected radio/checkbox choice captured from the artifact."""
+
+    question: str = ""
+    label: str
+    value: str = ""
+    group: str = ""
+
+
+class SessionSettingsRequest(BaseModel):
+    """Per-session security settings updated from the review shell top bar."""
+
+    allow_local_js: bool
+
+
 class FeedbackRequest(BaseModel):
     """Batch of user feedback submitted from the review sidebar."""
 
     general_message: str = ""
     annotations: list[AnnotationItem] = Field(default_factory=list)
+    choices: list[ChoiceItem] = Field(default_factory=list)
 
 
 class ApproveRequest(BaseModel):
@@ -41,6 +57,7 @@ class ApproveRequest(BaseModel):
 
     message: str = ""
     annotations: list[AnnotationItem] = Field(default_factory=list)
+    choices: list[ChoiceItem] = Field(default_factory=list)
 
 
 class SayRequest(BaseModel):
@@ -64,6 +81,7 @@ class SentBatch:
     kind: Literal["feedback", "approved"]
     general_message: str
     annotations: list[dict]
+    choices: list[dict] = field(default_factory=list)
     ts: float = field(default_factory=time.time)
 
 
@@ -74,6 +92,7 @@ class PollEvent:
     event_type: Literal["feedback", "approved", "closed"]
     general_message: str = ""
     annotations: list[dict] = field(default_factory=list)
+    choices: list[dict] = field(default_factory=list)
     ts: float = field(default_factory=time.time)
 
 
@@ -85,6 +104,7 @@ class SessionState:
     file_path: Path
     last_mtime_ns: int | None = None
     last_size: int | None = None
+    allow_local_js: bool = False
     sse_queues: set[asyncio.Queue[tuple[str, dict]]] = field(default_factory=set)
     had_viewer: bool = False
     close_timer: asyncio.Task[None] | None = None
