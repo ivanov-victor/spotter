@@ -270,7 +270,7 @@ def create_app(
             combined_events = [ev for ev in events if ev.event_type in ("feedback", "approved")]
             messages = [ev.general_message.strip() for ev in combined_events if ev.general_message.strip()]
             annotations = [ann for ev in combined_events for ann in ev.annotations]
-            choices = _merge_choices(combined_events)
+            choices = _merge_choices(approved_events)
             session.last_feedback_delivered_at = time.time()
             return {
                 "status": "approved",
@@ -287,14 +287,12 @@ def create_app(
                 session.event_signal.set()
             messages = [ev.general_message.strip() for ev in feedback_events if ev.general_message.strip()]
             annotations = [ann for ev in feedback_events for ann in ev.annotations]
-            choices = _merge_choices(feedback_events)
             session.last_feedback_delivered_at = time.time()
             return {
                 "status": "feedback",
                 "file": str(session.file_path),
                 "general_message": "\n\n".join(messages),
                 "annotations": annotations,
-                "choices": choices,
             }
 
         if closed_events:
@@ -560,15 +558,13 @@ def create_app(
         session = get_session_or_404(session_id)
         general_message = req.general_message.strip()
         annotations = [item.model_dump() for item in req.annotations]
-        choices = [item.model_dump() for item in req.choices]
-        if not general_message and not annotations and not choices:
+        if not general_message and not annotations:
             raise HTTPException(status_code=400, detail="Empty feedback batch")
 
         batch = SentBatch(
             kind="feedback",
             general_message=general_message,
             annotations=annotations,
-            choices=choices,
         )
         session.sent_history.append(batch)
         session.pending_events.append(
@@ -576,7 +572,6 @@ def create_app(
                 event_type="feedback",
                 general_message=general_message,
                 annotations=annotations,
-                choices=choices,
             )
         )
         session.event_signal.set()

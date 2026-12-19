@@ -445,8 +445,8 @@ def test_choices_roundtrip_and_approve(isolated_env) -> None:
     base = f"http://{info['host']}:{info['port']}"
     headers = {"X-Spotter-Token": info["token"]}
 
-    # Feedback with choices ONLY (no general_message, no annotations) is valid.
-    r1 = httpx.post(
+    # Feedback with empty message/annotations (even if caller passes choices) is rejected (400).
+    r_empty = httpx.post(
         f"{base}/api/sessions/{sid}/feedback",
         headers=headers,
         json={
@@ -463,14 +463,14 @@ def test_choices_roundtrip_and_approve(isolated_env) -> None:
         },
         timeout=5.0,
     )
-    assert r1.status_code == 200
+    assert r_empty.status_code == 400
 
-    # Second batch updates same radio group -> merged keeps latest pick.
-    r2 = httpx.post(
+    # Feedback with a message ignores choices so tentative selections are not sent during discussion.
+    r_fb = httpx.post(
         f"{base}/api/sessions/{sid}/feedback",
         headers=headers,
         json={
-            "general_message": "",
+            "general_message": "Still discussing options",
             "annotations": [],
             "choices": [
                 {
@@ -483,16 +483,35 @@ def test_choices_roundtrip_and_approve(isolated_env) -> None:
         },
         timeout=5.0,
     )
-    assert r2.status_code == 200
+    assert r_fb.status_code == 200
 
     poll_res = _run_cli(["poll", str(html), "--timeout", "2"], env)
     assert poll_res.returncode == 0
     assert "status: feedback" in poll_res.stdout
-    assert "Selected choices (1):" in poll_res.stdout
-    assert "[Security mode] Variant 2: Strict forever (value: v2)" in poll_res.stdout
+    assert "Still discussing options" in poll_res.stdout
+    assert "Selected choices" not in poll_res.stdout
 
-    # Approve with choice included.
-    r_app = httpx.post(
+    # Approve delivers choices (and merges multiple queued approvals keeping latest per radio group).
+    r_app1 = httpx.post(
+        f"{base}/api/sessions/{sid}/approve",
+        headers=headers,
+        json={
+            "message": "",
+            "annotations": [],
+            "choices": [
+                {
+                    "question": "Security mode",
+                    "label": "Variant 2: Strict forever",
+                    "value": "v2",
+                    "group": "sec-mode",
+                }
+            ],
+        },
+        timeout=5.0,
+    )
+    assert r_app1.status_code == 200
+
+    r_app2 = httpx.post(
         f"{base}/api/sessions/{sid}/approve",
         headers=headers,
         json={
@@ -509,7 +528,8 @@ def test_choices_roundtrip_and_approve(isolated_env) -> None:
         },
         timeout=5.0,
     )
-    assert r_app.status_code == 200
+    assert r_app2.status_code == 200
+
     app_poll = _run_cli(["poll", str(html), "--timeout", "2"], env)
     assert app_poll.returncode == 0
     assert "status: approved" in app_poll.stdout

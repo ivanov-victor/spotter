@@ -594,6 +594,13 @@
       font-weight: 600;
     }
 
+    .choices-hint {
+      font-size: 11px;
+      color: #86efac;
+      margin-top: 6px;
+      opacity: 0.9;
+    }
+
     @keyframes spotter-pulse-ring {
       0% { box-shadow: inset 0 0 0 2px rgba(91, 140, 255, 0.9), 0 0 0 0 rgba(91, 140, 255, 0.45); background-color: rgba(91, 140, 255, 0.16); }
       70% { box-shadow: inset 0 0 0 2px rgba(91, 140, 255, 0.55), 0 0 0 5px rgba(91, 140, 255, 0); background-color: rgba(91, 140, 255, 0.08); }
@@ -644,6 +651,7 @@
             <span id="choicesCount" class="count-pill">0</span>
           </div>
           <div id="choicesList" class="choices-list"></div>
+          <div id="choicesHint" class="choices-hint"></div>
         </div>
 
         <div class="drafts-header">
@@ -695,9 +703,10 @@
           sentApproved: "Approved",
           sentToast: "Feedback sent to agent.",
           approvedToast: "Artifact approved. Review complete.",
-          errorEmpty: "Add at least one annotation, choice, or general comment.",
+          errorEmpty: "Add at least one annotation or general comment.",
           annotationsShort: "notes",
           choicesTitle: "Selected",
+          choicesHint: "Sent when you click Approve",
           choicesShort: "choices",
           jsNone: "JS: none",
           jsNoneTip: "This HTML artifact contains no scripts.",
@@ -705,7 +714,7 @@
           jsBlockedTip: "Artifact scripts are blocked by Strict CSP. Click to allow local JS only (network stays blocked).",
           jsLocalOn: "JS: Local ON (no net)",
           jsLocalOnTip: "Local artifact JS is enabled without network access. Click to return to Strict mode.",
-          choiceSelectedToast: "Option added to Selected — add an optional comment or click Send / Approve."
+          choiceSelectedToast: "Option saved in Selected — it will be sent when you click Approve."
         },
         ru: {
           inspect: "Инспектор [I]",
@@ -730,9 +739,10 @@
           sentApproved: "Одобрено",
           sentToast: "Правки отправлены агенту.",
           approvedToast: "Артефакт одобрен. Ревью завершено.",
-          errorEmpty: "Добавьте заметку, выберите вариант или напишите комментарий.",
+          errorEmpty: "Добавьте хотя бы одну заметку или общий комментарий.",
           annotationsShort: "заметок",
           choicesTitle: "Выбрано",
+          choicesHint: "Отправится по кнопке «Одобрить»",
           choicesShort: "выборов",
           jsNone: "JS: нет",
           jsNoneTip: "В этом HTML-файле нет скриптов.",
@@ -740,7 +750,7 @@
           jsBlockedTip: "Скрипты заблокированы Strict CSP. Нажмите, чтобы разрешить только локальный JS (сеть останется закрытой).",
           jsLocalOn: "JS: локальный ВКЛ",
           jsLocalOnTip: "Локальный JS включён без доступа к сети. Нажмите, чтобы вернуть Strict-режим.",
-          choiceSelectedToast: "Вариант добавлен в «Выбрано» — можно дописать комментарий или нажать «Отправить» / «Одобрить»."
+          choiceSelectedToast: "Вариант сохранён в «Выбрано» — он отправится при нажатии «Одобрить»."
         }
       };
 
@@ -774,6 +784,7 @@
       const choicesTitle = document.getElementById("choicesTitle");
       const choicesCount = document.getElementById("choicesCount");
       const choicesList = document.getElementById("choicesList");
+      const choicesHint = document.getElementById("choicesHint");
       const draftsTitle = document.getElementById("draftsTitle");
       const draftsCount = document.getElementById("draftsCount");
       const draftsList = document.getElementById("draftsList");
@@ -781,7 +792,6 @@
       const sendBtn = document.getElementById("sendBtn");
       const approveBtn = document.getElementById("approveBtn");
       const toastEl = document.getElementById("toast");
-      const composerEl = document.querySelector(".composer");
 
       fileNameEl.textContent = boot.fileName;
       fileNameEl.title = boot.filePath;
@@ -940,6 +950,7 @@
           delBtn.addEventListener("click", () => {
             drafts = drafts.filter((d) => d.id !== draft.id);
             if (editingId === draft.id) editingId = null;
+            postToIframe({ type: "spotter:highlight", selector: null, scrollIntoView: false });
             renderDrafts();
             syncPins();
           });
@@ -1027,6 +1038,7 @@
         const active = getActiveChoices();
         choicesTitle.textContent = t("choicesTitle");
         choicesCount.textContent = String(active.length);
+        choicesHint.textContent = t("choicesHint");
         choicesSection.classList.toggle("visible", active.length > 0);
         choicesList.innerHTML = "";
         active.forEach((choice) => {
@@ -1122,8 +1134,7 @@
 
       async function handleSend() {
         const general_message = generalInput.value.trim();
-        const activeChoices = getActiveChoices();
-        if (!general_message && drafts.length === 0 && activeChoices.length === 0) {
+        if (!general_message && drafts.length === 0) {
           showToast(t("errorEmpty"), true);
           return;
         }
@@ -1134,23 +1145,16 @@
             general_message,
             annotations: drafts.map(({ kind, quote, heading, selector, html_snippet, comment }) => ({
               kind, quote, heading, selector, html_snippet, comment
-            })),
-            choices: activeChoices.map(({ question, label, value, group }) => ({
-              question: question || "",
-              label,
-              value: value || "",
-              group: group || ""
             }))
           };
           const res = await apiPost("feedback", payload);
           drafts = [];
           editingId = null;
           generalInput.value = "";
-          activeChoices.forEach((c) => dismissedChoiceKeys.add(c.key));
           if (res.batch) sentHistory.push(res.batch);
-          renderChoices();
           renderDrafts();
           renderActivity();
+          postToIframe({ type: "spotter:highlight", selector: null, scrollIntoView: false });
           syncPins();
           showToast(t("sentToast"), false);
         } catch (err) {
@@ -1187,6 +1191,7 @@
           renderChoices();
           renderDrafts();
           renderActivity();
+          postToIframe({ type: "spotter:highlight", selector: null, scrollIntoView: false });
           syncPins();
           showToast(t("approvedToast"), false);
         } catch (err) {
@@ -1211,6 +1216,10 @@
           renderJsToggle();
         }
       }
+
+      draftsList.addEventListener("mouseleave", () => {
+        postToIframe({ type: "spotter:highlight", selector: null, scrollIntoView: false });
+      });
 
       jsToggleBtn.addEventListener("click", handleToggleJs);
       inspectBtn.addEventListener("click", () => setPicker(!pickerEnabled));
@@ -1286,7 +1295,7 @@
           }
           renderChoices();
           if (userChanged) {
-            [choicesSection, composerEl].forEach((el) => {
+            [choicesSection, approveBtn].forEach((el) => {
               if (!el) return;
               el.classList.remove("pulse-highlight");
               void el.offsetWidth;

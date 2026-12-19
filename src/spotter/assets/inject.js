@@ -20,8 +20,13 @@
   let lang = "en";
   let pickerEnabled = false;
   let hoveredEl = null;
+  let sidebarHighlightEl = null;
+  let altHeld = false;
   let pins = [];
   let pendingDraft = null;
+  let pendingTargetEl = null;
+  let lastMouseX = null;
+  let lastMouseY = null;
   let scrollRaf = null;
   let lastScrollSent = 0;
 
@@ -36,6 +41,7 @@
   style.textContent = `
     :host { all: initial; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
     .box { position: fixed; pointer-events: none; border: 2px solid #5b8cff; background: rgba(91, 140, 255, 0.12); border-radius: 4px; display: none; box-sizing: border-box; }
+    .box.active-target { border-width: 2.5px; border-color: #3b82f6; background: rgba(59, 130, 246, 0.18); box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.25); }
     .box.sidebar-hl { border-color: #f59e0b; background: rgba(245, 158, 11, 0.16); }
     .tag-badge { position: fixed; pointer-events: none; background: #151922; color: #dbeafe; border: 1px solid #5b8cff; font-size: 11px; font-family: ui-monospace, Menlo, monospace; padding: 2px 6px; border-radius: 4px; display: none; white-space: nowrap; max-width: 280px; overflow: hidden; text-overflow: ellipsis; }
     .float-btn { position: fixed; pointer-events: auto; background: #151922; color: #fff; border: 1px solid #5b8cff; border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 600; cursor: pointer; box-shadow: 0 4px 14px rgba(0,0,0,0.35); display: none; }
@@ -54,6 +60,9 @@
 
   const hoverBox = document.createElement("div");
   hoverBox.className = "box";
+
+  const activeBox = document.createElement("div");
+  activeBox.className = "box active-target";
 
   const sidebarBox = document.createElement("div");
   sidebarBox.className = "box sidebar-hl";
@@ -89,7 +98,7 @@
   const pinsLayer = document.createElement("div");
   pinsLayer.className = "pins-layer";
 
-  shadow.append(style, pinsLayer, sidebarBox, hoverBox, tagBadge, floatBtn, popover);
+  shadow.append(style, pinsLayer, sidebarBox, activeBox, hoverBox, tagBadge, floatBtn, popover);
 
   function t(key) {
     return (I18N[lang] && I18N[lang][key]) || I18N.en[key] || key;
@@ -241,18 +250,36 @@
     popover.style.top = top + "px";
   }
 
-  function openPopover(draft, anchorRect) {
+  function renderActiveTarget() {
+    if (!pendingDraft) {
+      activeBox.style.display = "none";
+      return;
+    }
+    if (pendingTargetEl && document.documentElement.contains(pendingTargetEl)) {
+      positionRectBox(activeBox, pendingTargetEl.getBoundingClientRect());
+    }
+  }
+
+  function openPopover(draft, anchorRect, targetEl) {
     pendingDraft = draft;
+    pendingTargetEl = targetEl || null;
     floatBtn.style.display = "none";
     popQuote.textContent = draft.quote || draft.selector;
     popTextarea.value = "";
     popover.style.display = "block";
+    if (pendingTargetEl) {
+      positionRectBox(activeBox, pendingTargetEl.getBoundingClientRect());
+    } else if (anchorRect) {
+      positionRectBox(activeBox, anchorRect);
+    }
     clampPopoverPosition(anchorRect);
     setTimeout(() => popTextarea.focus(), 0);
   }
 
   function closePopover() {
     pendingDraft = null;
+    pendingTargetEl = null;
+    activeBox.style.display = "none";
     popover.style.display = "none";
     popTextarea.value = "";
   }
@@ -304,11 +331,27 @@
     }
   }
 
+  function renderHighlights() {
+    if (sidebarHighlightEl && document.documentElement.contains(sidebarHighlightEl)) {
+      positionRectBox(sidebarBox, sidebarHighlightEl.getBoundingClientRect());
+    } else {
+      sidebarHighlightEl = null;
+      sidebarBox.style.display = "none";
+    }
+    if (hoveredEl && document.documentElement.contains(hoveredEl) && (pickerEnabled || altHeld) && !pendingDraft) {
+      updateHover(hoveredEl);
+    } else if (hoveredEl && !pendingDraft) {
+      hideHover();
+    }
+    renderActiveTarget();
+  }
+
   function schedulePinRender() {
     if (scrollRaf) return;
     scrollRaf = requestAnimationFrame(() => {
       scrollRaf = null;
       renderPins();
+      renderHighlights();
     });
   }
 
@@ -326,7 +369,14 @@
   });
 
   document.addEventListener("mousemove", (ev) => {
-    if (!pickerEnabled || pendingDraft) return;
+    lastMouseX = ev.clientX;
+    lastMouseY = ev.clientY;
+    altHeld = ev.altKey;
+    if (pendingDraft) return;
+    if (!pickerEnabled && !altHeld) {
+      if (hoveredEl) hideHover();
+      return;
+    }
     const target = resolveTargetElement(document.elementFromPoint(ev.clientX, ev.clientY));
     if (target !== hoveredEl) {
       updateHover(target);
@@ -342,7 +392,7 @@
     ev.preventDefault();
     ev.stopPropagation();
     hideHover();
-    openPopover(buildDraft("element", target), target.getBoundingClientRect());
+    openPopover(buildDraft("element", target), target.getBoundingClientRect(), target);
   }, true);
 
   document.addEventListener("mouseup", (ev) => {
@@ -369,7 +419,7 @@
     floatBtn.onclick = (btnEv) => {
       btnEv.preventDefault();
       btnEv.stopPropagation();
-      openPopover(buildDraft("text", anchorEl, text), rect);
+      openPopover(buildDraft("text", anchorEl, text), rect, anchorEl);
     };
   });
 
@@ -379,6 +429,15 @@
   });
 
   document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Alt") {
+      altHeld = true;
+      if (!pickerEnabled && !pendingDraft && lastMouseX !== null && lastMouseY !== null) {
+        const target = resolveTargetElement(document.elementFromPoint(lastMouseX, lastMouseY));
+        updateHover(target);
+      }
+      return;
+    }
+
     if (ev.key === "Escape") {
       if (pendingDraft) {
         closePopover();
@@ -401,6 +460,20 @@
       pickerEnabled = !pickerEnabled;
       if (!pickerEnabled) hideHover();
       postToShell({ type: "spotter:picker_state", enabled: pickerEnabled });
+    }
+  });
+
+  document.addEventListener("keyup", (ev) => {
+    if (ev.key === "Alt") {
+      altHeld = false;
+      if (!pickerEnabled) hideHover();
+    }
+  });
+
+  window.addEventListener("blur", () => {
+    altHeld = false;
+    if (!pickerEnabled) {
+      hideHover();
     }
   });
 
@@ -433,22 +506,30 @@
       schedulePinRender();
     } else if (msg.type === "spotter:highlight") {
       if (!msg.selector) {
+        sidebarHighlightEl = null;
         sidebarBox.style.display = "none";
         return;
       }
       try {
         const el = document.querySelector(msg.selector);
         if (!el) {
+          sidebarHighlightEl = null;
           sidebarBox.style.display = "none";
           return;
         }
+        sidebarHighlightEl = el;
         if (msg.scrollIntoView) {
           el.scrollIntoView({ behavior: "smooth", block: "center" });
-          requestAnimationFrame(() => positionRectBox(sidebarBox, el.getBoundingClientRect()));
+          requestAnimationFrame(() => {
+            if (sidebarHighlightEl === el) {
+              positionRectBox(sidebarBox, el.getBoundingClientRect());
+            }
+          });
         } else {
           positionRectBox(sidebarBox, el.getBoundingClientRect());
         }
       } catch (_) {
+        sidebarHighlightEl = null;
         sidebarBox.style.display = "none";
       }
     }

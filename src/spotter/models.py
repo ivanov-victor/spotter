@@ -49,7 +49,6 @@ class FeedbackRequest(BaseModel):
 
     general_message: str = ""
     annotations: list[AnnotationItem] = Field(default_factory=list)
-    choices: list[ChoiceItem] = Field(default_factory=list)
 
 
 class ApproveRequest(BaseModel):
