@@ -451,8 +451,12 @@
       return;
     }
 
-    const tag = ev.target && ev.target.tagName;
-    if (tag === "INPUT" || tag === "TEXTAREA" || (ev.target && ev.target.isContentEditable)) {
+    if (pendingDraft) {
+      return;
+    }
+    const origin = (ev.composedPath && ev.composedPath()[0]) || ev.target;
+    const tag = origin && origin.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (origin && origin.isContentEditable)) {
       return;
     }
     if ((ev.key === "i" || ev.key === "I") && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
