@@ -43,6 +43,10 @@ from spotter.models import (
 
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 
+ALLOWED_HTML_EXTENSIONS: frozenset[str] = frozenset({".html", ".htm", ".xhtml"})
+_VIEW_COOKIE_NAME = "spotter_session"
+_LAUNCH_KEY_TTL = 120.0
+
 ALLOWED_ASSET_EXTENSIONS: frozenset[str] = frozenset(
     {
         ".png",
@@ -101,6 +105,8 @@ def _env_float(name: str, default: float) -> float:
 class _ArtifactScriptCounter(HTMLParser):
     """Count executable script tags, inline event handlers, and javascript: URLs."""
 
+    CDATA_CONTENT_ELEMENTS = _SAFE_CDATA_ELEMENTS
+
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.count = 0
@@ -134,12 +140,12 @@ def count_artifact_scripts(html_text: str) -> int:
 
 
 def _compute_line_starts(text: str) -> list[int]:
-    """Return starting character offsets for each 1-indexed line in text."""
+    """Return 1-indexed line start offsets matching HTMLParser ('\\n' only)."""
     starts = [0]
-    offset = 0
-    for line in text.splitlines(keepends=True):
-        offset += len(line)
-        starts.append(offset)
+    pos = text.find("\n")
+    while pos != -1:
+        starts.append(pos + 1)
+        pos = text.find("\n", pos + 1)
     return starts
 
 
@@ -213,8 +219,37 @@ class _BodyCloseLocator(HTMLParser):
         if lineno < 1 or lineno > len(self._line_starts):
             return
         offset = self._line_starts[lineno - 1] + col
-        if self._html_text[offset : offset + 7].lower() == "</body>":
-            self.last_body_close = offset
+        snippet = self._html_text[offset : offset + 64]
+        if snippet.lower().startswith("</body"):
+            end_idx = snippet.find(">")
+            if end_idx != -1 and snippet[6:end_idx].strip() == "":
+                self.last_body_close = offset
+
+
+class _HeadOpenLocator(HTMLParser):
+    """Locate the end offset of the first real <head> start tag."""
+
+    CDATA_CONTENT_ELEMENTS = _SAFE_CDATA_ELEMENTS
+
+    def __init__(self, html_text: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self._html_text = html_text
+        self._line_starts = _compute_line_starts(html_text)
+        self.head_insert_pos: int | None = None
+
+    def handle_starttag(self, tag: str, _attrs: list[tuple[str, str | None]]) -> None:
+        if self.head_insert_pos is not None or tag.lower() != "head":
+            return
+        raw_tag = self.get_starttag_text()
+        if not raw_tag:
+            return
+        lineno, col = self.getpos()
+        if lineno < 1 or lineno > len(self._line_starts):
+            return
+        start = self._line_starts[lineno - 1] + col
+        end = start + len(raw_tag)
+        if self._html_text[start:end] == raw_tag:
+            self.head_insert_pos = end
 
 
 def _build_artifact_csp(port: int, *, allow_local_js: bool, nonce: str | None) -> str:
@@ -302,11 +337,25 @@ def _merge_choices(events: list[PollEvent]) -> list[dict[str, Any]]:
     return merged
 
 
-def _inject_script_into_html(html_text: str, script_js: str, *, nonce: str | None = None) -> str:
-    """Inline inject.js into HTML before the last real </body> tag or at EOF."""
+def _inject_script_into_html(
+    html_text: str,
+    script_js: str,
+    *,
+    nonce: str | None = None,
+    prefer_head: bool = False,
+) -> str:
+    """Inline inject.js right after <head> (if prefer_head) or before last real </body>."""
     safe_js = script_js.replace("</script", "<\\/script")
     nonce_attr = f' nonce="{nonce}"' if nonce else ""
     tag = f"<script data-spotter-injected{nonce_attr}>\n{safe_js}\n</script>"
+    if prefer_head:
+        head_locator = _HeadOpenLocator(html_text)
+        with contextlib.suppress(Exception):
+            head_locator.feed(html_text)
+            head_locator.close()
+        if head_locator.head_insert_pos is not None:
+            idx = head_locator.head_insert_pos
+            return f"{html_text[:idx]}\n{tag}\n{html_text[idx:]}"
     locator = _BodyCloseLocator(html_text)
     with contextlib.suppress(Exception):
         locator.feed(html_text)
@@ -345,6 +394,7 @@ def create_app(
     watch_interval: float | None = None,
     close_grace_seconds: float | None = None,
     shutdown_callback: Callable[[], None] | None = None,
+    shutdown_event: asyncio.Event | None = None,
 ) -> FastAPI:
     """Create the configured FastAPI application for the Spotter daemon."""
     resolved_idle_timeout = (
@@ -359,13 +409,35 @@ def create_app(
         else close_grace_seconds
     )
 
+    local_shutdown_event = shutdown_event if shutdown_event is not None else asyncio.Event()
     sessions: dict[str, SessionState] = {}
+    launch_keys: dict[str, tuple[str, float]] = {}
+    browser_sessions: set[str] = set()
     last_activity: dict[str, float] = {"ts": time.monotonic()}
     allowed_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
 
     def touch_activity() -> None:
         last_activity["ts"] = time.monotonic()
+
+    def _prune_launch_keys() -> None:
+        now = time.monotonic()
+        expired = [k for k, (_sid, exp) in launch_keys.items() if exp < now]
+        for k in expired:
+            launch_keys.pop(k, None)
+
+    def _has_valid_viewer_auth(request: Request) -> bool:
+        provided = request.headers.get("x-spotter-token", "")
+        if provided and hmac.compare_digest(provided, token):
+            return True
+        cookie_val = request.cookies.get(_VIEW_COOKIE_NAME, "")
+        return bool(cookie_val) and any(
+            hmac.compare_digest(cookie_val, existing) for existing in browser_sessions
+        )
+
+    def require_viewer_auth(request: Request) -> None:
+        if not _has_valid_viewer_auth(request):
+            raise HTTPException(status_code=403, detail="Forbidden")
 
     def check_origin(request: Request) -> None:
         origin = request.headers.get("origin")
@@ -392,7 +464,9 @@ def create_app(
         return session
 
     def broadcast_status(session: SessionState) -> None:
-        _broadcast(session, "agent_status", {"status": session.agent_status()})
+        status = session.agent_status()
+        session.last_broadcast_status = status
+        _broadcast(session, "agent_status", {"status": status})
 
     def _read_script_count(session: SessionState) -> int:
         try:
@@ -453,9 +527,17 @@ def create_app(
         return None
 
     async def file_watcher_loop() -> None:
-        while True:
+        while not local_shutdown_event.is_set():
             await asyncio.sleep(max(0.05, resolved_watch_interval))
             for session in list(sessions.values()):
+                if session.sse_queues:
+                    cur_status = session.agent_status()
+                    if (
+                        session.last_broadcast_status is not None
+                        and cur_status != session.last_broadcast_status
+                    ):
+                        broadcast_status(session)
+
                 try:
                     stat_result = os.stat(session.file_path)
                 except FileNotFoundError:
@@ -510,6 +592,7 @@ def create_app(
         try:
             yield
         finally:
+            local_shutdown_event.set()
             watcher_task.cancel()
             idle_task.cancel()
             for session in list(sessions.values()):
@@ -535,6 +618,11 @@ def create_app(
         resolved = Path(req.path).expanduser().resolve()
         if not resolved.exists() or not resolved.is_file():
             raise HTTPException(status_code=404, detail=f"File not found: {resolved}")
+        if resolved.suffix.lower() not in ALLOWED_HTML_EXTENSIONS:
+            raise HTTPException(
+                status_code=403,
+                detail="Only HTML artifact files (.html, .htm, .xhtml) are allowed",
+            )
 
         sid = compute_session_id(resolved)
         stat_result = os.stat(resolved)
@@ -545,6 +633,7 @@ def create_app(
                 file_path=resolved,
                 last_mtime_ns=stat_result.st_mtime_ns,
                 last_size=stat_result.st_size,
+                raw_secret=secrets.token_urlsafe(24),
             )
             sessions[sid] = session
         else:
@@ -559,6 +648,8 @@ def create_app(
             session.file_path = resolved
             session.last_mtime_ns = stat_result.st_mtime_ns
             session.last_size = stat_result.st_size
+            if not session.raw_secret:
+                session.raw_secret = secrets.token_urlsafe(24)
             session.pending_events = [
                 ev for ev in session.pending_events if ev.event_type != "closed"
             ]
@@ -575,24 +666,54 @@ def create_app(
                     },
                 )
 
+        _prune_launch_keys()
+        launch_key = secrets.token_urlsafe(32)
+        launch_keys[launch_key] = (sid, time.monotonic() + _LAUNCH_KEY_TTL)
+
         return {
             "session_id": sid,
             "file": str(resolved),
-            "url": f"http://127.0.0.1:{port}/view/{sid}",
+            "url": f"http://127.0.0.1:{port}/view/{sid}?k={launch_key}",
             "has_active_viewers": len(session.sse_queues) > 0,
         }
 
     @app.get("/view/{session_id}")
-    async def view_session(session_id: str) -> HTMLResponse:
+    async def view_session(
+        session_id: str,
+        request: Request,
+        k: str | None = Query(default=None),
+    ) -> Any:
         session = get_session_or_404(session_id)
+        if k is not None:
+            _prune_launch_keys()
+            entry = launch_keys.pop(k, None)
+            if entry is None or entry[0] != session_id or entry[1] < time.monotonic():
+                raise HTTPException(status_code=403, detail="Invalid or expired launch key")
+            browser_token = secrets.token_urlsafe(32)
+            browser_sessions.add(browser_token)
+            touch_activity()
+            resp = RedirectResponse(url=f"/view/{session_id}", status_code=303)
+            resp.set_cookie(
+                key=_VIEW_COOKIE_NAME,
+                value=browser_token,
+                httponly=True,
+                samesite="strict",
+                path="/",
+            )
+            return resp
+
+        require_viewer_auth(request)
         touch_activity()
         shell_html = (ASSETS_DIR / "shell.html").read_text(encoding="utf-8")
+        initial_status = session.agent_status()
+        session.last_broadcast_status = initial_status
         bootstrap = {
             "sessionId": session.session_id,
+            "rawBasePath": f"/raw/{session.session_id}/s/{session.raw_secret}/",
             "fileName": session.file_path.name,
             "filePath": str(session.file_path),
             "token": token,
-            "initialStatus": session.agent_status(),
+            "initialStatus": initial_status,
             "allowLocalJs": session.allow_local_js,
             "scriptCount": _read_script_count(session),
             "agentMessages": [asdict(m) for m in session.agent_messages],
@@ -606,18 +727,11 @@ def create_app(
                 "Cache-Control": "no-store",
                 "Content-Security-Policy": _build_shell_csp(port),
                 "X-Content-Type-Options": "nosniff",
+                "X-DNS-Prefetch-Control": "off",
             },
         )
 
-    @app.get("/raw/{session_id}")
-    async def raw_redirect(session_id: str, request: Request) -> RedirectResponse:
-        get_session_or_404(session_id)
-        query = f"?{request.url.query}" if request.url.query else ""
-        return RedirectResponse(url=f"/raw/{session_id}/{query}", status_code=307)
-
-    @app.get("/raw/{session_id}/")
-    async def raw_html(session_id: str) -> HTMLResponse:
-        session = get_session_or_404(session_id)
+    def _serve_raw_html(session: SessionState) -> HTMLResponse:
         if not session.file_path.is_file():
             raise HTTPException(status_code=404, detail="Artifact file not found on disk")
 
@@ -625,20 +739,24 @@ def create_app(
         html_text = _neutralize_meta_refresh(html_text)
         inject_js = (ASSETS_DIR / "inject.js").read_text(encoding="utf-8")
         nonce = None if session.allow_local_js else secrets.token_urlsafe(16)
-        rendered = _inject_script_into_html(html_text, inject_js, nonce=nonce)
+        rendered = _inject_script_into_html(
+            html_text,
+            inject_js,
+            nonce=nonce,
+            prefer_head=True,
+        )
         csp = _build_artifact_csp(port, allow_local_js=session.allow_local_js, nonce=nonce)
         return HTMLResponse(
             content=rendered,
             headers={
                 "Content-Security-Policy": csp,
                 "X-Content-Type-Options": "nosniff",
+                "X-DNS-Prefetch-Control": "off",
                 "Cache-Control": "no-store",
             },
         )
 
-    @app.get("/raw/{session_id}/{asset_path:path}")
-    async def raw_asset(session_id: str, asset_path: str) -> FileResponse:
-        session = get_session_or_404(session_id)
+    def _serve_raw_asset(session: SessionState, asset_path: str) -> FileResponse:
         if not asset_path or asset_path.startswith("/") or "\\" in asset_path:
             raise HTTPException(status_code=403, detail="Invalid asset path")
 
@@ -650,6 +768,10 @@ def create_app(
         candidate = (base_dir / asset_path).resolve()
         if not candidate.is_relative_to(base_dir):
             raise HTTPException(status_code=403, detail="Path escapes artifact directory")
+
+        rel_parts = candidate.relative_to(base_dir).parts
+        if not rel_parts or any(part in ("", ".", "..") or part.startswith(".") for part in rel_parts):
+            raise HTTPException(status_code=403, detail="Forbidden asset path")
 
         if candidate.suffix.lower() not in ALLOWED_ASSET_EXTENSIONS:
             raise HTTPException(status_code=403, detail="Disallowed asset file type")
@@ -663,25 +785,47 @@ def create_app(
                 "Cache-Control": "no-store",
                 "Content-Security-Policy": _build_asset_csp(port),
                 "X-Content-Type-Options": "nosniff",
+                "X-DNS-Prefetch-Control": "off",
             },
         )
+
+    @app.get("/raw/{session_id}")
+    async def raw_redirect(session_id: str, request: Request) -> RedirectResponse:
+        get_session_or_404(session_id)
+        require_viewer_auth(request)
+        query = f"?{request.url.query}" if request.url.query else ""
+        return RedirectResponse(url=f"/raw/{session_id}/{query}", status_code=307)
+
+    @app.get("/raw/{session_id}/s/{raw_secret}/")
+    async def raw_html_secret(session_id: str, raw_secret: str) -> HTMLResponse:
+        session = get_session_or_404(session_id)
+        if not session.raw_secret or not hmac.compare_digest(raw_secret, session.raw_secret):
+            raise HTTPException(status_code=403, detail="Forbidden")
+        return _serve_raw_html(session)
+
+    @app.get("/raw/{session_id}/s/{raw_secret}/{asset_path:path}")
+    async def raw_asset_secret(session_id: str, raw_secret: str, asset_path: str) -> FileResponse:
+        session = get_session_or_404(session_id)
+        if not session.raw_secret or not hmac.compare_digest(raw_secret, session.raw_secret):
+            raise HTTPException(status_code=403, detail="Forbidden")
+        return _serve_raw_asset(session, asset_path)
+
+    @app.get("/raw/{session_id}/")
+    async def raw_html(session_id: str, request: Request) -> HTMLResponse:
+        session = get_session_or_404(session_id)
+        require_viewer_auth(request)
+        return _serve_raw_html(session)
+
+    @app.get("/raw/{session_id}/{asset_path:path}")
+    async def raw_asset(session_id: str, asset_path: str, request: Request) -> FileResponse:
+        session = get_session_or_404(session_id)
+        require_viewer_auth(request)
+        return _serve_raw_asset(session, asset_path)
 
     @app.get("/events/{session_id}", dependencies=[Depends(verify_sse_auth)])
     async def events_stream(session_id: str, request: Request) -> StreamingResponse:
         session = get_session_or_404(session_id)
         queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue(maxsize=128)
-        session.sse_queues.add(queue)
-        session.had_viewer = True
-
-        if session.close_timer is not None and not session.close_timer.done():
-            session.close_timer.cancel()
-            session.close_timer = None
-
-        session.pending_events = [
-            ev for ev in session.pending_events if ev.event_type != "closed"
-        ]
-        if not session.pending_events:
-            session.event_signal.clear()
 
         async def _schedule_close_if_empty() -> None:
             try:
@@ -694,8 +838,21 @@ def create_app(
                 return
 
         async def event_generator() -> AsyncIterator[str]:
+            session.sse_queues.add(queue)
+            session.had_viewer = True
+            if session.close_timer is not None and not session.close_timer.done():
+                session.close_timer.cancel()
+                session.close_timer = None
+            session.pending_events = [
+                ev for ev in session.pending_events if ev.event_type != "closed"
+            ]
+            if not session.pending_events:
+                session.event_signal.clear()
+
             try:
-                yield _format_sse("agent_status", {"status": session.agent_status()})
+                initial_status = session.agent_status()
+                session.last_broadcast_status = initial_status
+                yield _format_sse("agent_status", {"status": initial_status})
                 yield _format_sse(
                     "settings",
                     {
@@ -703,17 +860,37 @@ def create_app(
                         "script_count": _read_script_count(session),
                     },
                 )
-                while True:
+                while not local_shutdown_event.is_set():
                     if await request.is_disconnected():
                         break
+                    queue_wait = asyncio.create_task(queue.get())
+                    shutdown_wait = asyncio.create_task(local_shutdown_event.wait())
                     try:
-                        event_name, payload = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        done, _pending = await asyncio.wait(
+                            {queue_wait, shutdown_wait},
+                            timeout=15.0,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    finally:
+                        for task in (queue_wait, shutdown_wait):
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(queue_wait, shutdown_wait, return_exceptions=True)
+
+                    if local_shutdown_event.is_set():
+                        break
+                    if queue_wait in done and not queue_wait.cancelled():
+                        event_name, payload = queue_wait.result()
                         yield _format_sse(event_name, payload)
-                    except TimeoutError:
+                    elif not done:
                         yield ": ping\n\n"
             finally:
                 session.sse_queues.discard(queue)
-                if len(session.sse_queues) == 0 and session.had_viewer:
+                if (
+                    not local_shutdown_event.is_set()
+                    and len(session.sse_queues) == 0
+                    and session.had_viewer
+                ):
                     if session.close_timer is not None and not session.close_timer.done():
                         session.close_timer.cancel()
                     session.close_timer = asyncio.create_task(_schedule_close_if_empty())
@@ -825,6 +1002,9 @@ def create_app(
             disconnect_task = asyncio.create_task(_wait_for_disconnect(request))
 
             while True:
+                if local_shutdown_event.is_set():
+                    return {"status": "waiting", "file": str(session.file_path)}
+
                 if disconnect_task.done():
                     return {"status": "disconnected", "file": str(session.file_path)}
 
@@ -841,17 +1021,23 @@ def create_app(
 
                 event_wait = asyncio.create_task(session.event_signal.wait())
                 cancel_wait = asyncio.create_task(cancel_event.wait())
+                shutdown_wait = asyncio.create_task(local_shutdown_event.wait())
                 try:
                     done, _pending = await asyncio.wait(
-                        {event_wait, cancel_wait, disconnect_task},
+                        {event_wait, cancel_wait, disconnect_task, shutdown_wait},
                         timeout=remaining,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                 finally:
-                    for task in (event_wait, cancel_wait):
+                    for task in (event_wait, cancel_wait, shutdown_wait):
                         if not task.done():
                             task.cancel()
-                    await asyncio.gather(event_wait, cancel_wait, return_exceptions=True)
+                    await asyncio.gather(
+                        event_wait, cancel_wait, shutdown_wait, return_exceptions=True
+                    )
+
+                if local_shutdown_event.is_set():
+                    return {"status": "waiting", "file": str(session.file_path)}
 
                 if disconnect_task.done():
                     return {"status": "disconnected", "file": str(session.file_path)}
@@ -923,24 +1109,6 @@ def run_daemon() -> None:
     port = int(sock.getsockname()[1])
     token = secrets.token_urlsafe(32)
 
-    server_ref: dict[str, uvicorn.Server] = {}
-
-    def trigger_shutdown() -> None:
-        server = server_ref.get("server")
-        if server is not None:
-            server.should_exit = True
-
-    app = create_app(token=token, port=port, shutdown_callback=trigger_shutdown)
-    config = uvicorn.Config(
-        app,
-        host="127.0.0.1",
-        port=port,
-        access_log=False,
-        log_level="warning",
-    )
-    server = uvicorn.Server(config)
-    server_ref["server"] = server
-
     info_path = daemon_json_path()
     _write_daemon_json_atomic(
         info_path,
@@ -953,8 +1121,44 @@ def run_daemon() -> None:
         },
     )
 
+    async def _serve() -> None:
+        loop = asyncio.get_running_loop()
+        shutdown_event = asyncio.Event()
+        server_ref: dict[str, uvicorn.Server] = {}
+
+        def trigger_shutdown() -> None:
+            shutdown_event.set()
+            server = server_ref.get("server")
+            if server is not None:
+                server.should_exit = True
+
+        app = create_app(
+            token=token,
+            port=port,
+            shutdown_callback=trigger_shutdown,
+            shutdown_event=shutdown_event,
+        )
+        config = uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=port,
+            access_log=False,
+            log_level="warning",
+            timeout_graceful_shutdown=2.0,
+        )
+        server = uvicorn.Server(config)
+        orig_handle_exit = server.handle_exit
+
+        def _handle_exit(sig: int, frame: Any) -> None:
+            orig_handle_exit(sig, frame)
+            loop.call_soon_threadsafe(shutdown_event.set)
+
+        server.handle_exit = _handle_exit  # type: ignore[method-assign]
+        server_ref["server"] = server
+        await server.serve(sockets=[sock])
+
     try:
-        asyncio.run(server.serve(sockets=[sock]))
+        asyncio.run(_serve())
     finally:
         with contextlib.suppress(OSError, ValueError, AttributeError):
             if info_path.exists():

@@ -306,15 +306,19 @@ def test_security_assets_say_and_file_watcher(isolated_env) -> None:
     )
     assert null_origin.status_code == 403
 
-    # /view/{id} & /raw/{id}/ security headers + untouched file on disk
-    view_resp = httpx.get(f"{base}/view/{sid}", timeout=5.0)
+    # /view/{id} & /raw/{id}/ require auth; check security headers + untouched file on disk
+    assert httpx.get(f"{base}/view/{sid}", timeout=5.0).status_code == 403
+    assert httpx.get(f"{base}/raw/{sid}/", timeout=5.0).status_code == 403
+    assert httpx.get(f"{base}/raw/{sid}/style.css", timeout=5.0).status_code == 403
+
+    view_resp = httpx.get(f"{base}/view/{sid}", headers=headers, timeout=5.0)
     assert view_resp.status_code == 200
     assert "window.__SPOTTER_BOOTSTRAP__ = {" in view_resp.text
     assert "__SPOTTER_BOOTSTRAP_DATA__" not in view_resp.text
     assert 'sandbox="allow-scripts allow-popups"' in view_resp.text
     assert "allow-same-origin" not in view_resp.text
 
-    raw_resp = httpx.get(f"{base}/raw/{sid}/", timeout=5.0)
+    raw_resp = httpx.get(f"{base}/raw/{sid}/", headers=headers, timeout=5.0)
     assert raw_resp.status_code == 200
     csp = raw_resp.headers["content-security-policy"]
     assert "default-src 'none'" in csp
@@ -325,10 +329,10 @@ def test_security_assets_say_and_file_watcher(isolated_env) -> None:
     assert html.read_text(encoding="utf-8") == original_html
 
     # Sibling static asset allowed; dotfile, non-static, traversal blocked
-    assert httpx.get(f"{base}/raw/{sid}/style.css", timeout=5.0).status_code == 200
-    assert httpx.get(f"{base}/raw/{sid}/.env", timeout=5.0).status_code == 403
-    assert httpx.get(f"{base}/raw/{sid}/helper.py", timeout=5.0).status_code == 403
-    assert httpx.get(f"{base}/raw/{sid}/../outside.png", timeout=5.0).status_code in (403, 404)
+    assert httpx.get(f"{base}/raw/{sid}/style.css", headers=headers, timeout=5.0).status_code == 200
+    assert httpx.get(f"{base}/raw/{sid}/.env", headers=headers, timeout=5.0).status_code == 403
+    assert httpx.get(f"{base}/raw/{sid}/helper.py", headers=headers, timeout=5.0).status_code == 403
+    assert httpx.get(f"{base}/raw/{sid}/../outside.png", headers=headers, timeout=5.0).status_code in (403, 404)
 
     # SSE receives agent_message from `spotter say` and `reload` when HTML changes
     events_seen: list[str] = []
@@ -376,14 +380,14 @@ def test_strict_csp_nonce_and_js_toggle(isolated_env) -> None:
     base = f"http://{info['host']}:{info['port']}"
     headers = {"X-Spotter-Token": info["token"]}
 
-    view_resp = httpx.get(f"{base}/view/{sid}", timeout=5.0)
+    view_resp = httpx.get(f"{base}/view/{sid}", headers=headers, timeout=5.0)
     assert view_resp.status_code == 200
     assert '"scriptCount": 1' in view_resp.text
     assert '"allowLocalJs": false' in view_resp.text
 
     # Strict CSP uses unique per-request nonce matching injected script tag.
-    r1 = httpx.get(f"{base}/raw/{sid}/", timeout=5.0)
-    r2 = httpx.get(f"{base}/raw/{sid}/", timeout=5.0)
+    r1 = httpx.get(f"{base}/raw/{sid}/", headers=headers, timeout=5.0)
+    r2 = httpx.get(f"{base}/raw/{sid}/", headers=headers, timeout=5.0)
     csp1 = r1.headers["content-security-policy"]
     csp2 = r2.headers["content-security-policy"]
     m1 = re.search(r"script-src 'nonce-([^']+)'", csp1)
@@ -416,7 +420,7 @@ def test_strict_csp_nonce_and_js_toggle(isolated_env) -> None:
     assert on_res.json()["allow_local_js"] is True
     assert on_res.json()["script_count"] == 1
 
-    raw_on = httpx.get(f"{base}/raw/{sid}/", timeout=5.0)
+    raw_on = httpx.get(f"{base}/raw/{sid}/", headers=headers, timeout=5.0)
     csp_on = raw_on.headers["content-security-policy"]
     assert "default-src 'none'" in csp_on
     assert "connect-src 'none'" in csp_on
@@ -432,7 +436,7 @@ def test_strict_csp_nonce_and_js_toggle(isolated_env) -> None:
         timeout=5.0,
     )
     assert off_res.status_code == 200
-    raw_off = httpx.get(f"{base}/raw/{sid}/", timeout=5.0)
+    raw_off = httpx.get(f"{base}/raw/{sid}/", headers=headers, timeout=5.0)
     assert "script-src 'nonce-" in raw_off.headers["content-security-policy"]
 
 
@@ -559,9 +563,9 @@ def test_svg_raw_csp_and_host_rebinding_protection(isolated_env) -> None:
     base = f"http://127.0.0.1:{port}"
     headers = {"X-Spotter-Token": info["token"]}
 
-    # Static assets (.svg, .css) must enforce strict sandboxed CSP + nosniff.
+    # Static assets (.svg, .css) must enforce strict sandboxed CSP + nosniff + dns-prefetch off.
     for asset_name in ("diagram.svg", "style.css"):
-        resp = httpx.get(f"{base}/raw/{sid}/{asset_name}", timeout=5.0)
+        resp = httpx.get(f"{base}/raw/{sid}/{asset_name}", headers=headers, timeout=5.0)
         assert resp.status_code == 200
         asset_csp = resp.headers["content-security-policy"]
         assert "sandbox;" in asset_csp
@@ -569,6 +573,7 @@ def test_svg_raw_csp_and_host_rebinding_protection(isolated_env) -> None:
         assert "script-src 'none'" in asset_csp
         assert "connect-src 'none'" in asset_csp
         assert resp.headers["x-content-type-options"] == "nosniff"
+        assert resp.headers["x-dns-prefetch-control"] == "off"
 
     # /raw/{sid}/ must include sandbox allow-scripts allow-popups + nosniff in both strict and local-JS modes.
     for allow_js in (False, True):
@@ -578,18 +583,20 @@ def test_svg_raw_csp_and_host_rebinding_protection(isolated_env) -> None:
             json={"allow_local_js": allow_js},
             timeout=5.0,
         )
-        raw_resp = httpx.get(f"{base}/raw/{sid}/", timeout=5.0)
+        raw_resp = httpx.get(f"{base}/raw/{sid}/", headers=headers, timeout=5.0)
         assert raw_resp.status_code == 200
         assert "sandbox allow-scripts allow-popups;" in raw_resp.headers["content-security-policy"]
         assert raw_resp.headers["x-content-type-options"] == "nosniff"
+        assert raw_resp.headers["x-dns-prefetch-control"] == "off"
 
-    # /view/{sid} must include CSP and nosniff.
-    view_resp = httpx.get(f"{base}/view/{sid}", timeout=5.0)
+    # /view/{sid} must include CSP, nosniff, and dns-prefetch off.
+    view_resp = httpx.get(f"{base}/view/{sid}", headers=headers, timeout=5.0)
     assert view_resp.status_code == 200
     view_csp = view_resp.headers["content-security-policy"]
     assert "default-src 'none'" in view_csp
     assert "frame-ancestors 'none'" in view_csp
     assert view_resp.headers["x-content-type-options"] == "nosniff"
+    assert view_resp.headers["x-dns-prefetch-control"] == "off"
 
     # DNS rebinding protection: reject unexpected Host header across endpoints.
     evil_host = {"Host": f"evil.com:{port}"}
@@ -624,7 +631,8 @@ def test_meta_refresh_neutralization_and_body_injection(isolated_env) -> None:
     assert _run_cli(["open", str(html), "--no-browser"], env).returncode == 0
     info = _read_daemon_info(spotter_home)
     sid = _session_id(html)
-    raw_resp = httpx.get(f"http://127.0.0.1:{info['port']}/raw/{sid}/", timeout=5.0)
+    headers = {"X-Spotter-Token": info["token"]}
+    raw_resp = httpx.get(f"http://127.0.0.1:{info['port']}/raw/{sid}/", headers=headers, timeout=5.0)
     assert raw_resp.status_code == 200
     assert raw_resp.text.count("<!-- spotter: blocked meta refresh -->") == 3
     assert "https://evil.example" not in raw_resp.text
@@ -830,6 +838,173 @@ def test_frontend_assets_contain_choice_and_selector_fixes() -> None:
     assert 'if (cur === document.body)' in inject_js
     assert "spotter:restore_choices" in inject_js
     assert "spotter:restore_choices" in shell_html
+    assert "spotter:uncheck_choice" in inject_js
+    assert "spotter:uncheck_choice" in shell_html
+    assert "uncheckedChoices" in shell_html
+    assert 'Symbol.for("spotter.injected")' in inject_js
+    assert "_parentPostMessage" in inject_js
+    assert "DOMContentLoaded" in inject_js
+    assert "rawBasePath" in shell_html
     assert "awaitingChoicesRestore" in shell_html
     assert "kind: kind || \"\"" in shell_html
     assert "changedInput.type === \"radio\" && changedInput.name" in inject_js
+
+
+def test_stop_with_active_sse_and_poll_actually_exits(isolated_env) -> None:
+    tmp_path, spotter_home, env = isolated_env
+    html = tmp_path / "stop_sse.html"
+    html.write_text("<html><body><h1>Active</h1></body></html>", encoding="utf-8")
+    assert _run_cli(["open", str(html), "--no-browser"], env).returncode == 0
+
+    info = _read_daemon_info(spotter_home)
+    daemon_pid = int(info["pid"])
+    sid = _session_id(html)
+    base = f"http://127.0.0.1:{info['port']}"
+
+    def _hold_sse() -> None:
+        try:
+            with httpx.stream(
+                "GET", f"{base}/events/{sid}?token={info['token']}", timeout=10.0
+            ) as stream:
+                for _line in stream.iter_lines():
+                    pass
+        except httpx.HTTPError:
+            return
+
+    sse_thread = threading.Thread(target=_hold_sse, daemon=True)
+    sse_thread.start()
+    poll_proc = subprocess.Popen(
+        [sys.executable, "-m", "spotter.cli", "poll", str(html), "--timeout", "0"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    time.sleep(0.3)
+
+    stop_res = _run_cli(["stop"], env, timeout=8.0)
+    assert stop_res.returncode == 0, stop_res.stderr
+    assert "status: stopped" in stop_res.stdout
+    assert not (spotter_home / "daemon.json").exists()
+
+    poll_proc.wait(timeout=5.0)
+    sse_thread.join(timeout=3.0)
+
+    # Confirm the daemon PID actually exited (not left as a zombie/orphan).
+    with pytest.raises(ProcessLookupError):
+        os.kill(daemon_pid, 0)
+
+
+def test_meta_refresh_with_unicode_line_separators_and_spaced_body(isolated_env) -> None:
+    from spotter.daemon import _inject_script_into_html
+
+    tmp_path, spotter_home, env = isolated_env
+    html = tmp_path / "sep.html"
+    html.write_text(
+        "<html><head>\u2028\r\f\v\x85\u2029"
+        '<meta http-equiv="refresh" content="0;url=https://evil.example">'
+        "</head><body><p>ok</p></body ></html>",
+        encoding="utf-8",
+    )
+    assert _run_cli(["open", str(html), "--no-browser"], env).returncode == 0
+    info = _read_daemon_info(spotter_home)
+    sid = _session_id(html)
+    headers = {"X-Spotter-Token": info["token"]}
+
+    raw_resp = httpx.get(f"http://127.0.0.1:{info['port']}/raw/{sid}/", headers=headers, timeout=5.0)
+    assert raw_resp.status_code == 200
+    assert "<!-- spotter: blocked meta refresh -->" in raw_resp.text
+    assert "https://evil.example" not in raw_resp.text
+    # prefer_head injects inside <head> before body/artifact scripts.
+    assert raw_resp.text.index("<script data-spotter-injected") < raw_resp.text.index("</head>")
+
+    spaced = "<html><body><p>x</p></body \t></html>"
+    res = _inject_script_into_html(spaced, "/*js*/", nonce="n1", prefer_head=False)
+    assert res.index("<script data-spotter-injected") < res.index("</body \t>")
+
+
+def test_view_cookie_auth_one_time_key_raw_secret_and_html_only(isolated_env) -> None:
+    tmp_path, spotter_home, env = isolated_env
+    artifact_dir = tmp_path / "auth"
+    artifact_dir.mkdir()
+    html = artifact_dir / "doc.html"
+    html.write_text("<html><head><link rel='stylesheet' href='s.css'></head><body><p>ok</p></body></html>", encoding="utf-8")
+    (artifact_dir / "s.css").write_text("body{color:#fff}", encoding="utf-8")
+    secret_file = artifact_dir / "secret.txt"
+    secret_file.write_text("TOP_SECRET", encoding="utf-8")
+
+    open_res = _run_cli(["open", str(html), "--no-browser"], env)
+    assert open_res.returncode == 0
+    info = _read_daemon_info(spotter_home)
+    sid = _session_id(html)
+    base = f"http://127.0.0.1:{info['port']}"
+    headers = {"X-Spotter-Token": info["token"]}
+
+    # Non-HTML files cannot be registered via /api/sessions/open.
+    non_html = httpx.post(
+        f"{base}/api/sessions/open",
+        headers=headers,
+        json={"path": str(secret_file)},
+        timeout=5.0,
+    )
+    assert non_html.status_code == 403
+
+    # Unauthenticated /view/ and /raw/ are rejected.
+    assert httpx.get(f"{base}/view/{sid}", timeout=5.0).status_code == 403
+    assert httpx.get(f"{base}/raw/{sid}/", timeout=5.0).status_code == 403
+
+    # Mint a launch URL and exchange one-time ?k=... for an HttpOnly; SameSite=Strict cookie.
+    m = re.search(r"url: (http://\S+)", open_res.stdout)
+    assert m is not None
+    launch_url = m.group(1)
+    assert "?k=" in launch_url
+
+    with httpx.Client(follow_redirects=False, timeout=5.0) as client:
+        r_exchange = client.get(launch_url)
+        assert r_exchange.status_code == 303
+        assert r_exchange.headers["location"] == f"/view/{sid}"
+        set_cookie = r_exchange.headers["set-cookie"].lower()
+        assert "httponly" in set_cookie
+        assert "samesite=strict" in set_cookie
+
+        # One-time key cannot be reused.
+        assert client.get(launch_url).status_code == 403
+
+        # Clean /view/{sid} succeeds with cookie and includes unguessable rawBasePath.
+        r_view = client.get(f"{base}/view/{sid}")
+        assert r_view.status_code == 200
+        bm = re.search(r'"rawBasePath": "(/raw/[^"]+/)"', r_view.text)
+        assert bm is not None
+        raw_base = bm.group(1)
+
+    # rawBasePath works WITHOUT cookies (for sandboxed opaque-origin iframes).
+    assert httpx.get(f"{base}{raw_base}", timeout=5.0).status_code == 200
+    assert httpx.get(f"{base}{raw_base}s.css", timeout=5.0).status_code == 200
+    # Wrong raw_secret is rejected.
+    assert httpx.get(f"{base}/raw/{sid}/s/wrongsecret/", timeout=5.0).status_code == 403
+
+
+def test_symlink_to_dotfile_blocked_and_script_counter_cdata(isolated_env) -> None:
+    from spotter.daemon import count_artifact_scripts
+
+    tmp_path, spotter_home, env = isolated_env
+    artifact_dir = tmp_path / "sym"
+    hidden_dir = artifact_dir / ".hidden"
+    hidden_dir.mkdir(parents=True)
+    (hidden_dir / "secret.js").write_text("const secret = 1;", encoding="utf-8")
+    (artifact_dir / "public.js").symlink_to(hidden_dir / "secret.js")
+    (artifact_dir / "ok.js").write_text("const ok = 1;", encoding="utf-8")
+    html = artifact_dir / "page.html"
+    html.write_text("<html><body><p>hi</p></body></html>", encoding="utf-8")
+
+    assert _run_cli(["open", str(html), "--no-browser"], env).returncode == 0
+    info = _read_daemon_info(spotter_home)
+    sid = _session_id(html)
+    base = f"http://127.0.0.1:{info['port']}"
+    headers = {"X-Spotter-Token": info["token"]}
+
+    assert httpx.get(f"{base}/raw/{sid}/public.js", headers=headers, timeout=5.0).status_code == 403
+    assert httpx.get(f"{base}/raw/{sid}/ok.js", headers=headers, timeout=5.0).status_code == 200
+
+    assert count_artifact_scripts("<textarea><script>x</script></textarea><title><script>y</script></title>") == 0
+    assert count_artifact_scripts("<textarea>ok</textarea><script>real()</script>") == 1

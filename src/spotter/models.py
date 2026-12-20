@@ -113,6 +113,8 @@ class SessionState:
     active_poll_id: str | None = None
     poll_cancel_events: dict[str, asyncio.Event] = field(default_factory=dict)
     last_feedback_delivered_at: float | None = None
+    last_broadcast_status: str | None = None
+    raw_secret: str = ""
     agent_messages: deque[AgentMessage] = field(default_factory=lambda: deque(maxlen=50))
     sent_history: deque[SentBatch] = field(default_factory=lambda: deque(maxlen=50))
 

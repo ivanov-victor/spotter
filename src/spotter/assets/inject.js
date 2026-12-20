@@ -1,6 +1,13 @@
 (function () {
-  if (window.__SPOTTER_INJECTED__) return;
-  window.__SPOTTER_INJECTED__ = true;
+  const _injectedKey = Symbol.for("spotter.injected");
+  if (window[_injectedKey]) return;
+  Object.defineProperty(window, _injectedKey, {
+    value: true,
+    configurable: false,
+    writable: false,
+    enumerable: false
+  });
+  const _parentPostMessage = window.parent.postMessage.bind(window.parent);
 
   const I18N = {
     en: {
@@ -112,7 +119,7 @@
   }
 
   function postToShell(msg) {
-    window.parent.postMessage(msg, "*");
+    _parentPostMessage(msg, "*");
   }
 
   function normalizeText(raw, limit) {
@@ -519,41 +526,29 @@
     } else if (msg.type === "spotter:sync_pins" && Array.isArray(msg.pins)) {
       pins = msg.pins;
       schedulePinRender();
+    } else if (msg.type === "spotter:uncheck_choice" && msg.choice && typeof msg.choice === "object") {
+      const inputs = getChoiceInputs();
+      const matched = findMatchingChoiceInput(inputs, msg.choice);
+      if (matched) {
+        matched.checked = false;
+        interactedInputs.delete(matched);
+      }
+      emitChoices(null, { synced: true });
     } else if (msg.type === "spotter:restore_choices" && Array.isArray(msg.choices)) {
       const inputs = getChoiceInputs();
+      if (Array.isArray(msg.unchecked)) {
+        for (const u of msg.unchecked) {
+          if (!u || typeof u !== "object") continue;
+          const unmatched = findMatchingChoiceInput(inputs, u);
+          if (unmatched) {
+            unmatched.checked = false;
+            interactedInputs.delete(unmatched);
+          }
+        }
+      }
       for (const saved of msg.choices) {
         if (!saved || typeof saved !== "object") continue;
-        let matched = null;
-        if (saved.inputId) {
-          matched = inputs.find(
-            (input) => input.id === saved.inputId && (!saved.kind || input.type === saved.kind)
-          ) || null;
-        }
-        if (!matched && saved.group && saved.value && String(saved.value).toLowerCase() !== "on") {
-          matched = inputs.find(
-            (input) =>
-              input.type === (saved.kind || input.type) &&
-              input.name === saved.group &&
-              input.value === saved.value
-          ) || null;
-        }
-        if (!matched) {
-          matched = inputs.find(
-            (input) =>
-              (!saved.kind || input.type === saved.kind) &&
-              (input.name || "") === (saved.group || "") &&
-              extractChoiceQuestion(input) === (saved.question || "") &&
-              extractChoiceLabel(input) === (saved.label || "")
-          ) || null;
-        }
-        if (!matched) {
-          matched = inputs.find(
-            (input) =>
-              (!saved.kind || input.type === saved.kind) &&
-              extractChoiceQuestion(input) === (saved.question || "") &&
-              extractChoiceLabel(input) === (saved.label || "")
-          ) || null;
-        }
+        const matched = findMatchingChoiceInput(inputs, saved);
         if (matched) {
           matched.checked = true;
           interactedInputs.add(matched);
@@ -650,6 +645,39 @@
     return input.name || "";
   }
 
+  function findMatchingChoiceInput(inputs, saved) {
+    if (!saved || typeof saved !== "object") return null;
+    if (saved.inputId) {
+      const byId = inputs.find(
+        (input) => input.id === saved.inputId && (!saved.kind || input.type === saved.kind)
+      );
+      if (byId) return byId;
+    }
+    if (saved.group && saved.value && String(saved.value).toLowerCase() !== "on") {
+      const byGroupVal = inputs.find(
+        (input) =>
+          input.type === (saved.kind || input.type) &&
+          input.name === saved.group &&
+          input.value === saved.value
+      );
+      if (byGroupVal) return byGroupVal;
+    }
+    const byExact = inputs.find(
+      (input) =>
+        (!saved.kind || input.type === saved.kind) &&
+        (input.name || "") === (saved.group || "") &&
+        extractChoiceQuestion(input) === (saved.question || "") &&
+        extractChoiceLabel(input) === (saved.label || "")
+    );
+    if (byExact) return byExact;
+    return inputs.find(
+      (input) =>
+        (!saved.kind || input.type === saved.kind) &&
+        extractChoiceQuestion(input) === (saved.question || "") &&
+        extractChoiceLabel(input) === (saved.label || "")
+    ) || null;
+  }
+
   function getChoiceInputs() {
     return Array.from(document.querySelectorAll('input[type="radio"], input[type="checkbox"]')).filter(
       (input) =>
@@ -701,14 +729,29 @@
   function emitChoices(changedInput, opts) {
     let changedKey = null;
     let changedGroup = null;
+    let changedChoice = null;
+    let uncheckedChoice = null;
     if (changedInput) {
       const inputs = getChoiceInputs();
       const idx = inputs.indexOf(changedInput);
       const question = extractChoiceQuestion(changedInput);
       const label = extractChoiceLabel(changedInput);
+      const choiceObj = {
+        kind: changedInput.type,
+        inputId: changedInput.id || "",
+        group: changedInput.name || "",
+        question,
+        label,
+        value: changedInput.value || ""
+      };
       changedKey = buildChoiceKey(changedInput, idx, question, label);
       if (changedInput.type === "radio" && changedInput.name) {
         changedGroup = changedInput.name;
+      }
+      if (changedInput.checked) {
+        changedChoice = choiceObj;
+      } else if (changedInput.type === "checkbox") {
+        uncheckedChoice = choiceObj;
       }
     }
     postToShell({
@@ -716,7 +759,10 @@
       choices: collectChoices(),
       changedGroup,
       changedKey,
-      restored: Boolean(opts && opts.restored)
+      changedChoice,
+      uncheckedChoice,
+      restored: Boolean(opts && opts.restored),
+      synced: Boolean(opts && opts.synced)
     });
   }
 
@@ -735,6 +781,13 @@
   }, true);
 
   applyLang();
-  postToShell({ type: "spotter:ready" });
-  emitChoices(null);
+  function notifyReady() {
+    postToShell({ type: "spotter:ready" });
+    emitChoices(null);
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", notifyReady, { once: true });
+  } else {
+    notifyReady();
+  }
 })();

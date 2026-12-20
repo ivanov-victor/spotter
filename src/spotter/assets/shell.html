@@ -762,8 +762,52 @@
       let scriptCount = Number(boot.scriptCount || 0);
       let rawChoices = [];
       let dismissedChoiceKeys = new Set();
+      let uncheckedChoices = [];
       let pendingRestoreChoices = null;
+      let pendingRestoreUnchecked = null;
       let awaitingChoicesRestore = false;
+      const rawBasePath = boot.rawBasePath || ("/raw/" + boot.sessionId + "/");
+
+      function choicesMatch(a, b) {
+        if (!a || !b) return false;
+        if (a.inputId && b.inputId && a.inputId === b.inputId && (a.kind || "") === (b.kind || "")) {
+          return true;
+        }
+        if (
+          a.group && b.group && a.group === b.group &&
+          a.value && b.value && a.value === b.value &&
+          String(a.value).toLowerCase() !== "on" &&
+          (a.kind || "") === (b.kind || "")
+        ) {
+          return true;
+        }
+        return (
+          (a.kind || "") === (b.kind || "") &&
+          (a.group || "") === (b.group || "") &&
+          (a.question || "") === (b.question || "") &&
+          (a.label || "") === (b.label || "")
+        );
+      }
+
+      function addUncheckedChoice(choice) {
+        if (!choice || typeof choice !== "object") return;
+        const copy = {
+          kind: choice.kind || "",
+          inputId: choice.inputId || "",
+          group: choice.group || "",
+          question: choice.question || "",
+          label: choice.label || "",
+          value: choice.value || ""
+        };
+        if (!uncheckedChoices.some((existing) => choicesMatch(existing, copy))) {
+          uncheckedChoices.push(copy);
+        }
+      }
+
+      function removeUncheckedChoice(choice) {
+        if (!choice || typeof choice !== "object") return;
+        uncheckedChoices = uncheckedChoices.filter((existing) => !choicesMatch(existing, choice));
+      }
       let drafts = [];
       let editingId = null;
       let agentStatus = boot.initialStatus || "offline";
@@ -1066,6 +1110,8 @@
           removeBtn.textContent = "×";
           removeBtn.addEventListener("click", () => {
             dismissedChoiceKeys.add(choice.key);
+            addUncheckedChoice(choice);
+            postToIframe({ type: "spotter:uncheck_choice", choice: Object.assign({}, choice) });
             renderChoices();
           });
 
@@ -1118,9 +1164,13 @@
         if (!awaitingChoicesRestore) {
           const active = getActiveChoices();
           pendingRestoreChoices = active.length > 0 ? active.map((c) => Object.assign({}, c)) : null;
+          pendingRestoreUnchecked = uncheckedChoices.length > 0 ? uncheckedChoices.map((c) => Object.assign({}, c)) : null;
         }
-        awaitingChoicesRestore = Boolean(pendingRestoreChoices && pendingRestoreChoices.length > 0);
-        iframe.src = "/raw/" + boot.sessionId + "/?t=" + Date.now();
+        awaitingChoicesRestore = Boolean(
+          (pendingRestoreChoices && pendingRestoreChoices.length > 0) ||
+          (pendingRestoreUnchecked && pendingRestoreUnchecked.length > 0)
+        );
+        iframe.src = rawBasePath + "?t=" + Date.now();
       }
 
       async function apiPost(endpoint, payload) {
@@ -1194,7 +1244,11 @@
           drafts = [];
           editingId = null;
           generalInput.value = "";
-          activeChoices.forEach((c) => dismissedChoiceKeys.add(c.key));
+          activeChoices.forEach((c) => {
+            dismissedChoiceKeys.add(c.key);
+            addUncheckedChoice(c);
+            postToIframe({ type: "spotter:uncheck_choice", choice: Object.assign({}, c) });
+          });
           if (res.batch) sentHistory.push(res.batch);
           renderChoices();
           renderDrafts();
@@ -1272,8 +1326,15 @@
           postToIframe({ type: "spotter:set_lang", lang });
           postToIframe({ type: "spotter:set_picker", enabled: pickerEnabled });
           postToIframe({ type: "spotter:restore_scroll", y: savedScrollY });
-          if (pendingRestoreChoices && pendingRestoreChoices.length > 0) {
-            postToIframe({ type: "spotter:restore_choices", choices: pendingRestoreChoices });
+          if (
+            (pendingRestoreChoices && pendingRestoreChoices.length > 0) ||
+            (pendingRestoreUnchecked && pendingRestoreUnchecked.length > 0)
+          ) {
+            postToIframe({
+              type: "spotter:restore_choices",
+              choices: pendingRestoreChoices || [],
+              unchecked: pendingRestoreUnchecked || []
+            });
           }
           syncPins();
         } else if (msg.type === "spotter:scroll") {
@@ -1299,9 +1360,16 @@
           if (msg.restored || userChanged) {
             awaitingChoicesRestore = false;
             pendingRestoreChoices = null;
+            pendingRestoreUnchecked = null;
+          }
+          if (msg.changedChoice) {
+            removeUncheckedChoice(msg.changedChoice);
+          }
+          if (msg.uncheckedChoice) {
+            addUncheckedChoice(msg.uncheckedChoice);
           }
           rawChoices = msg.choices;
-          if (msg.changedKey) {
+          if (msg.changedKey && !msg.uncheckedChoice) {
             dismissedChoiceKeys.delete(msg.changedKey);
           }
           if (msg.changedGroup) {
@@ -1312,7 +1380,7 @@
             }
           }
           renderChoices();
-          if (userChanged) {
+          if (userChanged && !msg.uncheckedChoice) {
             [choicesSection, approveBtn].forEach((el) => {
               if (!el) return;
               el.classList.remove("pulse-highlight");
@@ -1371,7 +1439,7 @@
       });
 
       renderTexts();
-      iframe.src = "/raw/" + boot.sessionId + "/";
+      iframe.src = rawBasePath;
     })();
   </script>
 </body>

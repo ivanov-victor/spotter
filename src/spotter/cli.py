@@ -131,6 +131,15 @@ def _ensure_daemon() -> dict[str, Any]:
                     )
                 time.sleep(0.05)
 
+            with contextlib.suppress(OSError):
+                proc.terminate()
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=1.0)
             raise RuntimeError(f"Timed out waiting for Spotter daemon startup. Check {log_path}")
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
@@ -351,45 +360,65 @@ def _is_spotter_daemon_pid(pid: int) -> bool:
     return proc.returncode == 0 and "spotter.daemon" in proc.stdout
 
 
+def _wait_for_exit(pid: int, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _is_pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return not _is_pid_alive(pid)
+
+
 def _cmd_stop(_args: argparse.Namespace) -> int:
-    info = _read_daemon_info()
-    if info is None:
-        print("status: stopped")
-        return 0
-
-    pid = int(info["pid"])
-    verified_daemon = _is_daemon_healthy(info, timeout=0.5)
-    if verified_daemon:
-        with contextlib.suppress(urllib.error.URLError, OSError, ValueError):
-            _http_json(
-                "POST",
-                f"{_base_url(info)}/api/shutdown",
-                token=info["token"],
-                timeout=1.5,
-            )
-
-        deadline = time.monotonic() + 1.5
-        while time.monotonic() < deadline and _is_pid_alive(pid):
-            time.sleep(0.05)
-
-        if _is_pid_alive(pid):
-            with contextlib.suppress(OSError):
-                os.kill(pid, signal.SIGTERM)
-            term_deadline = time.monotonic() + 1.5
-            while time.monotonic() < term_deadline and _is_pid_alive(pid):
-                time.sleep(0.05)
-    elif _is_pid_alive(pid) and _is_spotter_daemon_pid(pid):
-        with contextlib.suppress(OSError):
-            os.kill(pid, signal.SIGTERM)
-        term_deadline = time.monotonic() + 1.5
-        while time.monotonic() < term_deadline and _is_pid_alive(pid):
-            time.sleep(0.05)
-
+    home = _spotter_home()
+    home.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
-        _daemon_json_path().unlink()
+        os.chmod(home, 0o700)
 
-    print("status: stopped")
-    return 0
+    lock_path = home / "daemon.lock"
+    with open(lock_path, "a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            info = _read_daemon_info()
+            if info is None:
+                print("status: stopped")
+                return 0
+
+            pid = int(info["pid"])
+            verified_daemon = _is_daemon_healthy(info, timeout=0.5)
+            is_daemon = verified_daemon or (_is_pid_alive(pid) and _is_spotter_daemon_pid(pid))
+
+            if verified_daemon:
+                with contextlib.suppress(urllib.error.URLError, OSError, ValueError):
+                    _http_json(
+                        "POST",
+                        f"{_base_url(info)}/api/shutdown",
+                        token=info["token"],
+                        timeout=1.5,
+                    )
+                _wait_for_exit(pid, 1.5)
+
+            if is_daemon and _is_pid_alive(pid):
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGTERM)
+                _wait_for_exit(pid, 1.5)
+
+            if is_daemon and _is_pid_alive(pid):
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+                _wait_for_exit(pid, 1.0)
+
+            if is_daemon and _is_pid_alive(pid):
+                print(f"error: failed to stop Spotter daemon (pid {pid})", file=sys.stderr)
+                return 1
+
+            with contextlib.suppress(OSError):
+                _daemon_json_path().unlink()
+
+            print("status: stopped")
+            return 0
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def build_parser() -> argparse.ArgumentParser:
