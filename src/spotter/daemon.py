@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import hashlib
 import hmac
 import json
@@ -12,6 +13,7 @@ import secrets
 import socket
 import time
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict
@@ -44,8 +46,17 @@ from spotter.models import (
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 
 ALLOWED_HTML_EXTENSIONS: frozenset[str] = frozenset({".html", ".htm", ".xhtml"})
-_VIEW_COOKIE_NAME = "spotter_session"
+_VIEW_COOKIE_PREFIX = "spotter_session_"
 _LAUNCH_KEY_TTL = 120.0
+_MAX_BROWSER_SESSIONS = 64
+_NON_EXECUTABLE_SCRIPT_TYPES: frozenset[str] = frozenset(
+    {
+        "application/json",
+        "application/ld+json",
+        "importmap",
+        "speculationrules",
+    }
+)
 
 ALLOWED_ASSET_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -118,12 +129,21 @@ class _ArtifactScriptCounter(HTMLParser):
         self._inspect(tag, attrs)
 
     def _inspect(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag.lower() == "script":
+        lower_tag = tag.lower()
+        if lower_tag == "script":
+            script_type = ""
+            for name, value in attrs:
+                if name.lower() == "type" and value:
+                    script_type = value.split(";", 1)[0].strip().lower()
+                    break
+            if script_type not in _NON_EXECUTABLE_SCRIPT_TYPES:
+                self.count += 1
+        elif lower_tag == "iframe" and any(name.lower() == "srcdoc" for name, _value in attrs):
             self.count += 1
         for name, value in attrs:
             lower_name = name.lower()
             if lower_name.startswith("on") or (
-                lower_name in ("href", "src", "action")
+                lower_name in ("href", "xlink:href", "src", "action", "formaction")
                 and value
                 and value.strip().lower().startswith("javascript:")
             ):
@@ -235,11 +255,17 @@ class _HeadOpenLocator(HTMLParser):
         super().__init__(convert_charrefs=True)
         self._html_text = html_text
         self._line_starts = _compute_line_starts(html_text)
+        self._inert_depth = 0
         self.head_insert_pos: int | None = None
         self.first_script_pos: int | None = None
 
     def handle_starttag(self, tag: str, _attrs: list[tuple[str, str | None]]) -> None:
         lower = tag.lower()
+        if lower in ("template", "noscript"):
+            self._inert_depth += 1
+            return
+        if self._inert_depth > 0:
+            return
         if lower == "head" and self.head_insert_pos is None:
             raw_tag = self.get_starttag_text()
             if not raw_tag:
@@ -260,6 +286,10 @@ class _HeadOpenLocator(HTMLParser):
                 end = start + len(raw_tag)
                 if self._html_text[start:end] == raw_tag:
                     self.first_script_pos = start
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in ("template", "noscript") and self._inert_depth > 0:
+            self._inert_depth -= 1
 
 
 def _build_artifact_csp(port: int, *, allow_local_js: bool, nonce: str | None) -> str:
@@ -336,7 +366,7 @@ def _merge_choices(events: list[PollEvent]) -> list[dict[str, Any]]:
             if kind == "checkbox":
                 key = ("checkbox", group, question, label, value)
             elif group:
-                key = ("group", group, question)
+                key = ("group", group)
             else:
                 key = ("item", question, label, value)
             if key in index_by_key:
@@ -424,9 +454,10 @@ def create_app(
 
     local_shutdown_event = shutdown_event if shutdown_event is not None else asyncio.Event()
     viewer_token = secrets.token_urlsafe(32)
+    view_cookie_name = f"{_VIEW_COOKIE_PREFIX}{port}"
     sessions: dict[str, SessionState] = {}
     launch_keys: dict[str, tuple[str, float]] = {}
-    browser_sessions: set[str] = set()
+    browser_sessions: deque[str] = deque(maxlen=_MAX_BROWSER_SESSIONS)
     last_activity: dict[str, float] = {"ts": time.monotonic()}
     allowed_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
     allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
@@ -444,7 +475,7 @@ def create_app(
         provided = request.headers.get("x-spotter-token", "")
         if provided and hmac.compare_digest(provided, token):
             return True
-        cookie_val = request.cookies.get(_VIEW_COOKIE_NAME, "")
+        cookie_val = request.cookies.get(view_cookie_name, "")
         return bool(cookie_val) and any(
             hmac.compare_digest(cookie_val, existing) for existing in browser_sessions
         )
@@ -479,7 +510,7 @@ def create_app(
         token_param: str | None = Query(default=None, alias="token"),
     ) -> None:
         check_origin(request)
-        cookie_val = request.cookies.get(_VIEW_COOKIE_NAME, "")
+        cookie_val = request.cookies.get(view_cookie_name, "")
         has_cookie = bool(cookie_val) and any(
             hmac.compare_digest(cookie_val, existing) for existing in browser_sessions
         )
@@ -587,6 +618,8 @@ def create_app(
                         or stat_result.st_size != session.last_size
                     )
                 ):
+                    if stat_result.st_size == 0:
+                        continue
                     session.last_mtime_ns = stat_result.st_mtime_ns
                     session.last_size = stat_result.st_size
                     _broadcast(
@@ -732,11 +765,11 @@ def create_app(
                     return RedirectResponse(url=f"/view/{session_id}", status_code=303)
                 raise HTTPException(status_code=403, detail="Invalid or expired launch key")
             browser_token = secrets.token_urlsafe(32)
-            browser_sessions.add(browser_token)
+            browser_sessions.append(browser_token)
             touch_activity()
             resp = RedirectResponse(url=f"/view/{session_id}", status_code=303)
             resp.set_cookie(
-                key=_VIEW_COOKIE_NAME,
+                key=view_cookie_name,
                 value=browser_token,
                 httponly=True,
                 samesite="strict",
@@ -1208,11 +1241,19 @@ def run_daemon() -> None:
     try:
         asyncio.run(_serve())
     finally:
-        with contextlib.suppress(OSError, ValueError, AttributeError):
-            if info_path.exists():
-                existing = json.loads(info_path.read_text(encoding="utf-8"))
-                if existing.get("pid") == os.getpid():
-                    info_path.unlink()
+        lock_path = spotter_home / "daemon.lock"
+        with (
+            contextlib.suppress(OSError, ValueError, AttributeError),
+            open(lock_path, "a+", encoding="utf-8") as lock_file,
+        ):
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    if info_path.exists():
+                        existing = json.loads(info_path.read_text(encoding="utf-8"))
+                        if existing.get("pid") == os.getpid():
+                            info_path.unlink()
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
         with contextlib.suppress(OSError):
             sock.close()
 

@@ -5,7 +5,7 @@ Use `spotter` when the user asks for a visual plan, architecture diagram, compar
 ## Workflow
 
 1. Create a clean, self-contained `.html` file (explicit styles/background; sibling static assets such as `.png`, `.svg`, or `.css` in the same directory are served safely via relative paths).
-   - **Strict Local-Only CSP by default:** artifacts run with zero external network access and artifact JavaScript blocked unless the user clicks **JS blocked (N) · Allow** in the top bar (which enables local JS only, still with zero network). Prefer pure HTML, CSS, and inline SVG over CDN libraries.
+   - **Strict Local-Only CSP by default:** artifacts run with zero external network access and artifact JavaScript blocked unless the user clicks **JS blocked (N) · Allow** in the top bar (which enables local JS with `fetch`/XHR/external resources blocked; link navigation remains enabled). Prefer pure HTML, CSS, and inline SVG over CDN libraries.
    - **Clickable choice cards (zero JS):** when asking the user to pick between options, wrap `<input type="radio" name="group" data-spotter-choice data-spotter-question="Question">` (or `checkbox`) with styled `<label>` cards. Spotter's trusted `inject.js` keeps selected cards as a draft during discussion (`Send to Agent` / `status: feedback`) and sends them in `Selected choices (N):` **only on `Approve` (`status: approved`)**.
 2. Open it in the browser review shell:
    ```bash

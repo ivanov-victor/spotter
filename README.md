@@ -19,7 +19,7 @@ uv tool install -e .
 
 - The HTML artifact is rendered inside `<iframe sandbox="allow-scripts allow-popups">` (without `allow-same-origin`).
 - By default, `/raw/{id}/` enforces a **Strict Local-Only CSP** (`default-src 'none'`, explicit loopback origins for local static assets, `connect-src 'none'`, `base-uri 'none'`, `object-src 'none'`, and `script-src 'nonce-<random>'`). Only Spotter's injected script receives the per-request `nonce`, so artifact JS and external network requests (including `<img>` leaks and CDNs) are blocked.
-- When an HTML file contains `<script>` tags or inline handlers, Spotter detects them server-side and shows **`⚠ JS blocked (N) · Allow`** in the top bar. Clicking it enables **local-only JS** for that session while keeping all external network access blocked.
+- When an HTML file contains `<script>` tags or inline handlers, Spotter detects them server-side and shows **`⚠ JS blocked (N) · Allow`** in the top bar. Clicking it enables **local-only JS** for that session (`fetch`, XHR, and external resources stay blocked; link navigation remains enabled).
 - Trusted `inject.js` captures selected `radio`/`checkbox` choices (including pure-CSS clickable option cards) even when artifact JS is blocked; they stay as a draft during `Send to Agent` (`status: feedback`) and are delivered only on `Approve` (`status: approved`).
 - All `/api/*` endpoints (except `/api/health`) require `X-Spotter-Token` and reject unexpected `Origin` headers (such as `Origin: null` from the sandboxed iframe).
 - Sibling static assets next to the HTML file are served only from inside the artifact's directory, blocking dotfiles (`.env`, `.git`), path traversal (`../`), and non-static file types.

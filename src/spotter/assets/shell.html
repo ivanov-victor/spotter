@@ -807,6 +807,12 @@
 
       function removeUncheckedChoice(choice) {
         if (!choice || typeof choice !== "object") return;
+        if ((choice.kind || "") === "radio" && choice.group) {
+          uncheckedChoices = uncheckedChoices.filter(
+            (existing) => !((existing.kind || "") === "radio" && existing.group === choice.group)
+          );
+          return;
+        }
         uncheckedChoices = uncheckedChoices.filter((existing) => !choicesMatch(existing, choice));
       }
       let drafts = [];
@@ -1272,10 +1278,14 @@
         jsToggleBtn.disabled = true;
         try {
           const res = await apiPost("settings", { allow_local_js: !allowLocalJs });
-          allowLocalJs = Boolean(res.allow_local_js);
+          const nextAllow = Boolean(res.allow_local_js);
+          const changed = nextAllow !== allowLocalJs;
+          allowLocalJs = nextAllow;
           if (typeof res.script_count === "number") scriptCount = res.script_count;
           renderJsToggle();
-          reloadIframe();
+          if (changed) {
+            reloadIframe();
+          }
         } catch (err) {
           showToast(String(err), true);
           renderJsToggle();
@@ -1348,11 +1358,20 @@
         } else if (msg.type === "spotter:picker_state") {
           pickerEnabled = Boolean(msg.enabled);
           inspectBtn.classList.toggle("active", pickerEnabled);
-        } else if (msg.type === "spotter:add_annotation" && msg.payload) {
-          const item = Object.assign(
-            { id: "ann_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7) },
-            msg.payload
-          );
+        } else if (msg.type === "spotter:add_annotation" && msg.payload && typeof msg.payload === "object") {
+          const p = msg.payload;
+          const kind = p.kind === "text" || p.kind === "element" ? p.kind : null;
+          const comment = typeof p.comment === "string" ? p.comment.trim() : "";
+          if (!kind || !comment) return;
+          const item = {
+            id: "ann_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
+            kind,
+            quote: typeof p.quote === "string" ? p.quote : "",
+            heading: typeof p.heading === "string" ? p.heading : "",
+            selector: typeof p.selector === "string" ? p.selector : "",
+            html_snippet: typeof p.html_snippet === "string" ? p.html_snippet : "",
+            comment
+          };
           drafts.push(item);
           renderDrafts();
           syncPins();
@@ -1456,6 +1475,10 @@
           }
         } catch (_) {}
       });
+      es.onerror = () => {
+        agentStatus = "offline";
+        renderStatus();
+      };
 
       renderTexts();
       iframe.src = rawBasePath;

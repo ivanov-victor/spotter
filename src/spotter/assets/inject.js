@@ -708,7 +708,7 @@
   function buildChoiceKey(input, idx, question, label) {
     const group = input.name || "";
     if (input.type === "radio" && group) {
-      return "radio:" + group + ":" + question;
+      return "radio:" + group;
     }
     if (input.id) {
       return "item:id:" + input.id;
@@ -800,6 +800,7 @@
 
   applyLang();
   function notifyReady() {
+    document.documentElement.appendChild(host);
     postToShell({ type: "spotter:ready" });
     emitChoices(null);
   }

@@ -9,6 +9,7 @@ import fcntl
 import hashlib
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -357,7 +358,16 @@ def _is_spotter_daemon_pid(pid: int) -> bool:
         )
     except (OSError, subprocess.SubprocessError):
         return False
-    return proc.returncode == 0 and "spotter.daemon" in proc.stdout
+    if proc.returncode != 0:
+        return False
+    try:
+        argv = shlex.split(proc.stdout.strip())
+    except ValueError:
+        return False
+    return any(
+        argv[i] == "-m" and argv[i + 1] == "spotter.daemon"
+        for i in range(len(argv) - 1)
+    )
 
 
 def _wait_for_exit(pid: int, timeout: float) -> bool:

@@ -857,6 +857,11 @@ def test_frontend_assets_contain_choice_and_selector_fixes() -> None:
     assert "approvedAwaitingReload" in shell_html
     assert "if (sendBtn.disabled) return;" in shell_html
     assert "if (allowLocalJs !== prevAllow)" in shell_html
+    assert "const nextAllow = Boolean(res.allow_local_js);" in shell_html
+    assert "es.onerror = () =>" in shell_html
+    assert 'return "radio:" + group;' in inject_js
+    assert 'document.documentElement.appendChild(host);\n    postToShell({ type: "spotter:ready" });' in inject_js
+    assert "Object.assign" not in shell_html.split('spotter:add_annotation', 1)[1][:350]
     assert 'new EventSource("/events/" + boot.sessionId)' in shell_html
     assert "awaitingChoicesRestore" in shell_html
     assert "kind: kind || \"\"" in shell_html
@@ -979,6 +984,7 @@ def test_view_cookie_auth_one_time_key_raw_secret_and_html_only(isolated_env) ->
         assert r_exchange.status_code == 303
         assert r_exchange.headers["location"] == f"/view/{sid}"
         set_cookie = r_exchange.headers["set-cookie"].lower()
+        assert f"spotter_session_{info['port']}=" in set_cookie
         assert "httponly" in set_cookie
         assert "samesite=strict" in set_cookie
 
@@ -1151,3 +1157,53 @@ def test_stop_rejects_nonpositive_pid_safely(isolated_env) -> None:
         assert res.returncode == 0
         assert "status: stopped" in res.stdout
         assert not daemon_json.exists()
+
+
+def test_iteration5_counter_template_radio_key_and_empty_watch() -> None:
+    from spotter.daemon import (
+        _inject_script_into_html,
+        _merge_choices,
+        count_artifact_scripts,
+    )
+    from spotter.models import PollEvent
+
+    # Non-executable JSON/importmap scripts must not trigger JS-blocked warnings.
+    assert (
+        count_artifact_scripts(
+            '<script type="application/json">{"a":1}</script>'
+            '<script type="importmap">{}</script>'
+            '<script type="application/ld+json">{}</script>'
+        )
+        == 0
+    )
+    # Dangerous vectors must be counted.
+    assert count_artifact_scripts('<a xlink:href="javascript:alert(1)">x</a>') == 1
+    assert count_artifact_scripts('<button formaction="javascript:alert(1)">x</button>') == 1
+    assert count_artifact_scripts('<iframe srcdoc="<script>1</script>"></iframe>') == 1
+
+    # _HeadOpenLocator must ignore <head>/<script> inside <template> or <noscript>.
+    html_tpl = (
+        "<html><body>"
+        "<template><head><script>inert()</script></head></template>"
+        "<noscript><script>ns()</script></noscript>"
+        "<script>real()</script>"
+        "</body></html>"
+    )
+    res_tpl = _inject_script_into_html(html_tpl, "/*js*/", nonce="n1", prefer_head=True)
+    assert res_tpl.index("</noscript>") < res_tpl.index("<script data-spotter-injected") < res_tpl.index("<script>real()</script>")
+
+    # Radio choices sharing `name` merge even if `question` differs.
+    merged = _merge_choices(
+        [
+            PollEvent(
+                event_type="approved",
+                choices=[{"kind": "radio", "group": "x", "question": "Q1", "label": "Opt A", "value": "a"}],
+            ),
+            PollEvent(
+                event_type="approved",
+                choices=[{"kind": "radio", "group": "x", "question": "Q2", "label": "Opt B", "value": "b"}],
+            ),
+        ]
+    )
+    assert len(merged) == 1
+    assert merged[0]["label"] == "Opt B"
