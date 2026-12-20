@@ -227,7 +227,7 @@ class _BodyCloseLocator(HTMLParser):
 
 
 class _HeadOpenLocator(HTMLParser):
-    """Locate the end offset of the first real <head> start tag."""
+    """Locate the end offset of the first real <head> start tag or first <script>."""
 
     CDATA_CONTENT_ELEMENTS = _SAFE_CDATA_ELEMENTS
 
@@ -236,20 +236,30 @@ class _HeadOpenLocator(HTMLParser):
         self._html_text = html_text
         self._line_starts = _compute_line_starts(html_text)
         self.head_insert_pos: int | None = None
+        self.first_script_pos: int | None = None
 
     def handle_starttag(self, tag: str, _attrs: list[tuple[str, str | None]]) -> None:
-        if self.head_insert_pos is not None or tag.lower() != "head":
-            return
-        raw_tag = self.get_starttag_text()
-        if not raw_tag:
-            return
-        lineno, col = self.getpos()
-        if lineno < 1 or lineno > len(self._line_starts):
-            return
-        start = self._line_starts[lineno - 1] + col
-        end = start + len(raw_tag)
-        if self._html_text[start:end] == raw_tag:
-            self.head_insert_pos = end
+        lower = tag.lower()
+        if lower == "head" and self.head_insert_pos is None:
+            raw_tag = self.get_starttag_text()
+            if not raw_tag:
+                return
+            lineno, col = self.getpos()
+            if 1 <= lineno <= len(self._line_starts):
+                start = self._line_starts[lineno - 1] + col
+                end = start + len(raw_tag)
+                if self._html_text[start:end] == raw_tag:
+                    self.head_insert_pos = end
+        elif lower == "script" and self.first_script_pos is None:
+            raw_tag = self.get_starttag_text()
+            if not raw_tag:
+                return
+            lineno, col = self.getpos()
+            if 1 <= lineno <= len(self._line_starts):
+                start = self._line_starts[lineno - 1] + col
+                end = start + len(raw_tag)
+                if self._html_text[start:end] == raw_tag:
+                    self.first_script_pos = start
 
 
 def _build_artifact_csp(port: int, *, allow_local_js: bool, nonce: str | None) -> str:
@@ -356,6 +366,9 @@ def _inject_script_into_html(
         if head_locator.head_insert_pos is not None:
             idx = head_locator.head_insert_pos
             return f"{html_text[:idx]}\n{tag}\n{html_text[idx:]}"
+        if head_locator.first_script_pos is not None:
+            idx = head_locator.first_script_pos
+            return f"{html_text[:idx]}{tag}\n{html_text[idx:]}"
     locator = _BodyCloseLocator(html_text)
     with contextlib.suppress(Exception):
         locator.feed(html_text)
@@ -650,6 +663,11 @@ def create_app(
             session.last_size = stat_result.st_size
             if not session.raw_secret:
                 session.raw_secret = secrets.token_urlsafe(24)
+            if session.close_timer is not None and not session.close_timer.done():
+                session.close_timer.cancel()
+                session.close_timer = None
+            if not session.sse_queues:
+                session.had_viewer = False
             session.pending_events = [
                 ev for ev in session.pending_events if ev.event_type != "closed"
             ]
@@ -719,7 +737,7 @@ def create_app(
             "agentMessages": [asdict(m) for m in session.agent_messages],
             "sentHistory": [asdict(b) for b in session.sent_history],
         }
-        bootstrap_json = json.dumps(bootstrap, ensure_ascii=False).replace("</", "<\\/")
+        bootstrap_json = json.dumps(bootstrap, ensure_ascii=False).replace("<", "\\u003c")
         rendered = shell_html.replace("__SPOTTER_BOOTSTRAP_DATA__", bootstrap_json, 1)
         return HTMLResponse(
             content=rendered,
@@ -728,6 +746,7 @@ def create_app(
                 "Content-Security-Policy": _build_shell_csp(port),
                 "X-Content-Type-Options": "nosniff",
                 "X-DNS-Prefetch-Control": "off",
+                "Referrer-Policy": "no-referrer",
             },
         )
 
@@ -752,6 +771,7 @@ def create_app(
                 "Content-Security-Policy": csp,
                 "X-Content-Type-Options": "nosniff",
                 "X-DNS-Prefetch-Control": "off",
+                "Referrer-Policy": "no-referrer",
                 "Cache-Control": "no-store",
             },
         )
@@ -786,6 +806,7 @@ def create_app(
                 "Content-Security-Policy": _build_asset_csp(port),
                 "X-Content-Type-Options": "nosniff",
                 "X-DNS-Prefetch-Control": "off",
+                "Referrer-Policy": "no-referrer",
             },
         )
 
@@ -843,6 +864,11 @@ def create_app(
             if session.close_timer is not None and not session.close_timer.done():
                 session.close_timer.cancel()
                 session.close_timer = None
+            if session.close_timer is not None and not session.close_timer.done():
+                session.close_timer.cancel()
+                session.close_timer = None
+            if not session.sse_queues:
+                session.had_viewer = False
             session.pending_events = [
                 ev for ev in session.pending_events if ev.event_type != "closed"
             ]
@@ -993,6 +1019,9 @@ def create_app(
             if await request.is_disconnected():
                 return {"status": "disconnected", "file": str(session.file_path)}
 
+            if cancel_event.is_set():
+                return {"status": "superseded", "file": str(session.file_path)}
+
             immediate = drain_pending_events(session)
             if immediate is not None:
                 return immediate
@@ -1003,7 +1032,7 @@ def create_app(
 
             while True:
                 if local_shutdown_event.is_set():
-                    return {"status": "waiting", "file": str(session.file_path)}
+                    return {"status": "closed", "file": str(session.file_path)}
 
                 if disconnect_task.done():
                     return {"status": "disconnected", "file": str(session.file_path)}
@@ -1037,7 +1066,7 @@ def create_app(
                     )
 
                 if local_shutdown_event.is_set():
-                    return {"status": "waiting", "file": str(session.file_path)}
+                    return {"status": "closed", "file": str(session.file_path)}
 
                 if disconnect_task.done():
                     return {"status": "disconnected", "file": str(session.file_path)}

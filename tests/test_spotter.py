@@ -574,6 +574,7 @@ def test_svg_raw_csp_and_host_rebinding_protection(isolated_env) -> None:
         assert "connect-src 'none'" in asset_csp
         assert resp.headers["x-content-type-options"] == "nosniff"
         assert resp.headers["x-dns-prefetch-control"] == "off"
+        assert resp.headers["referrer-policy"] == "no-referrer"
 
     # /raw/{sid}/ must include sandbox allow-scripts allow-popups + nosniff in both strict and local-JS modes.
     for allow_js in (False, True):
@@ -588,6 +589,7 @@ def test_svg_raw_csp_and_host_rebinding_protection(isolated_env) -> None:
         assert "sandbox allow-scripts allow-popups;" in raw_resp.headers["content-security-policy"]
         assert raw_resp.headers["x-content-type-options"] == "nosniff"
         assert raw_resp.headers["x-dns-prefetch-control"] == "off"
+        assert raw_resp.headers["referrer-policy"] == "no-referrer"
 
     # /view/{sid} must include CSP, nosniff, and dns-prefetch off.
     view_resp = httpx.get(f"{base}/view/{sid}", headers=headers, timeout=5.0)
@@ -597,6 +599,7 @@ def test_svg_raw_csp_and_host_rebinding_protection(isolated_env) -> None:
     assert "frame-ancestors 'none'" in view_csp
     assert view_resp.headers["x-content-type-options"] == "nosniff"
     assert view_resp.headers["x-dns-prefetch-control"] == "off"
+    assert view_resp.headers["referrer-policy"] == "no-referrer"
 
     # DNS rebinding protection: reject unexpected Host header across endpoints.
     evil_host = {"Host": f"evil.com:{port}"}
@@ -844,7 +847,11 @@ def test_frontend_assets_contain_choice_and_selector_fixes() -> None:
     assert 'Symbol.for("spotter.injected")' in inject_js
     assert "_parentPostMessage" in inject_js
     assert "DOMContentLoaded" in inject_js
+    assert 'attachShadow({ mode: "closed" })' in inject_js
+    assert "event.source !== window.parent" in inject_js
+    assert "rect.bottom < 0" in inject_js
     assert "rawBasePath" in shell_html
+    assert "approvedAwaitingReload" in shell_html
     assert "awaitingChoicesRestore" in shell_html
     assert "kind: kind || \"\"" in shell_html
     assert "changedInput.type === \"radio\" && changedInput.name" in inject_js
@@ -887,8 +894,10 @@ def test_stop_with_active_sse_and_poll_actually_exits(isolated_env) -> None:
     assert "status: stopped" in stop_res.stdout
     assert not (spotter_home / "daemon.json").exists()
 
-    poll_proc.wait(timeout=5.0)
+    poll_out, _poll_err = poll_proc.communicate(timeout=5.0)
     sse_thread.join(timeout=3.0)
+    assert "status: closed" in poll_out
+    assert "status: waiting" not in poll_out
 
     # Confirm the daemon PID actually exited (not left as a zombie/orphan).
     with pytest.raises(ProcessLookupError):
@@ -1008,3 +1017,46 @@ def test_symlink_to_dotfile_blocked_and_script_counter_cdata(isolated_env) -> No
 
     assert count_artifact_scripts("<textarea><script>x</script></textarea><title><script>y</script></title>") == 0
     assert count_artifact_scripts("<textarea>ok</textarea><script>real()</script>") == 1
+
+
+def test_iteration3_bootstrap_escaping_close_timer_and_no_head_inject(isolated_env) -> None:
+    from spotter.daemon import _inject_script_into_html
+
+    tmp_path, spotter_home, env = isolated_env
+    html = tmp_path / "iter3.html"
+    html.write_text("<html><body><h1>Test</h1></body></html>", encoding="utf-8")
+    assert _run_cli(["open", str(html), "--no-browser"], env).returncode == 0
+
+    info = _read_daemon_info(spotter_home)
+    sid = _session_id(html)
+    base = f"http://127.0.0.1:{info['port']}"
+    headers = {"X-Spotter-Token": info["token"]}
+
+    # Bootstrap JSON must escape '<' as '\\u003c' to prevent <!-- + <script double-escape breaks.
+    assert (
+        httpx.post(
+            f"{base}/api/sessions/{sid}/say",
+            headers=headers,
+            json={"message": "<!-- <script>alert(1)</script>"},
+            timeout=5.0,
+        ).status_code
+        == 200
+    )
+    view_resp = httpx.get(f"{base}/view/{sid}", headers=headers, timeout=5.0)
+    assert view_resp.status_code == 200
+    assert r"\u003c!-- \u003cscript>alert(1)\u003c/script>" in view_resp.text
+    assert "<!-- <script>alert(1)</script>" not in view_resp.text
+
+    # Re-opening session cancels pending close_timer from a previously closed tab.
+    with httpx.stream("GET", f"{base}/events/{sid}?token={info['token']}", timeout=5.0) as stream:
+        next(stream.iter_lines())
+    assert _run_cli(["open", str(html), "--no-browser"], env).returncode == 0
+    time.sleep(0.55)
+    poll_res = _run_cli(["poll", str(html), "--timeout", "0.2"], env)
+    assert poll_res.returncode == 0
+    assert "status: waiting" in poll_res.stdout
+
+    # prefer_head without <head> injects before the first <script>.
+    no_head = "<script>window[Symbol.for('spotter.injected')]=true;</script><h1>Hi</h1>"
+    injected = _inject_script_into_html(no_head, "/*js*/", nonce="n1", prefer_head=True)
+    assert injected.index("<script data-spotter-injected") < injected.index("<script>window")

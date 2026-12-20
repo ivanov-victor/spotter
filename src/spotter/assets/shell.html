@@ -711,9 +711,9 @@
           jsNone: "JS: none",
           jsNoneTip: "This HTML artifact contains no scripts.",
           jsBlocked: "⚠ JS blocked ({n}) · Allow",
-          jsBlockedTip: "Artifact scripts are blocked by Strict CSP. Click to allow local JS only (network stays blocked).",
-          jsLocalOn: "JS: Local ON (no net)",
-          jsLocalOnTip: "Local artifact JS is enabled without network access. Click to return to Strict mode.",
+          jsBlockedTip: "Artifact scripts are blocked by Strict CSP. Click to allow local JS (fetch/resources stay blocked; link navigation remains enabled).",
+          jsLocalOn: "JS: Local ON (no fetch)",
+          jsLocalOnTip: "Local artifact JS is enabled (fetch/XHR/external resources blocked; link navigation remains enabled). Click to return to Strict mode.",
           choiceSelectedToast: "Option saved in Selected — it will be sent when you click Approve."
         },
         ru: {
@@ -747,9 +747,9 @@
           jsNone: "JS: нет",
           jsNoneTip: "В этом HTML-файле нет скриптов.",
           jsBlocked: "⚠ JS блок ({n}) · Вкл",
-          jsBlockedTip: "Скрипты заблокированы Strict CSP. Нажмите, чтобы разрешить только локальный JS (сеть останется закрытой).",
+          jsBlockedTip: "Скрипты заблокированы Strict CSP. Нажмите, чтобы разрешить локальный JS (fetch и внешние ресурсы останутся закрытыми; переходы по ссылкам работают).",
           jsLocalOn: "JS: локальный ВКЛ",
-          jsLocalOnTip: "Локальный JS включён без доступа к сети. Нажмите, чтобы вернуть Strict-режим.",
+          jsLocalOnTip: "Локальный JS включён (fetch/XHR/внешние ресурсы заблокированы; переходы по ссылкам работают). Нажмите, чтобы вернуть Strict-режим.",
           choiceSelectedToast: "Вариант сохранён в «Выбрано» — он отправится при нажатии «Одобрить»."
         }
       };
@@ -766,6 +766,7 @@
       let pendingRestoreChoices = null;
       let pendingRestoreUnchecked = null;
       let awaitingChoicesRestore = false;
+      let approvedAwaitingReload = false;
       const rawBasePath = boot.rawBasePath || ("/raw/" + boot.sessionId + "/");
 
       function choicesMatch(a, b) {
@@ -1249,6 +1250,7 @@
             addUncheckedChoice(c);
             postToIframe({ type: "spotter:uncheck_choice", choice: Object.assign({}, c) });
           });
+          approvedAwaitingReload = true;
           if (res.batch) sentHistory.push(res.batch);
           renderChoices();
           renderDrafts();
@@ -1408,6 +1410,16 @@
           if (data && typeof data.allow_local_js === "boolean") allowLocalJs = data.allow_local_js;
           renderJsToggle();
         } catch (_) {}
+        if (approvedAwaitingReload) {
+          approvedAwaitingReload = false;
+          dismissedChoiceKeys.clear();
+          uncheckedChoices = [];
+          rawChoices = [];
+          pendingRestoreChoices = null;
+          pendingRestoreUnchecked = null;
+          awaitingChoicesRestore = false;
+          renderChoices();
+        }
         reloadIframe();
       });
       es.addEventListener("settings", (ev) => {

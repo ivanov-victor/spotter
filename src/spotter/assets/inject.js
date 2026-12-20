@@ -42,7 +42,7 @@
   host.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
   document.documentElement.appendChild(host);
 
-  const shadow = host.attachShadow({ mode: "open" });
+  const shadow = host.attachShadow({ mode: "closed" });
 
   const style = document.createElement("style");
   style.textContent = `
@@ -333,6 +333,14 @@
       if (!target) continue;
       const rect = target.getBoundingClientRect();
       if (rect.width === 0 && rect.height === 0) continue;
+      if (
+        rect.bottom < 0 ||
+        rect.top > window.innerHeight ||
+        rect.right < 0 ||
+        rect.left > window.innerWidth
+      ) {
+        continue;
+      }
 
       const btn = document.createElement("button");
       btn.type = "button";
@@ -511,6 +519,7 @@
   window.addEventListener("resize", schedulePinRender, { passive: true });
 
   window.addEventListener("message", (event) => {
+    if (event.source !== window.parent) return;
     const msg = event.data;
     if (!msg || typeof msg !== "object") return;
 
