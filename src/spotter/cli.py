@@ -384,7 +384,15 @@ def _cmd_stop(_args: argparse.Namespace) -> int:
                 print("status: stopped")
                 return 0
 
-            pid = int(info["pid"])
+            try:
+                pid = int(info["pid"])
+            except (TypeError, ValueError):
+                pid = -1
+            if pid <= 0:
+                with contextlib.suppress(OSError):
+                    _daemon_json_path().unlink()
+                print("status: stopped")
+                return 0
             verified_daemon = _is_daemon_healthy(info, timeout=0.5)
             is_daemon = verified_daemon or (_is_pid_alive(pid) and _is_spotter_daemon_pid(pid))
 

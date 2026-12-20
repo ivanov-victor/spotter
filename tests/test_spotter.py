@@ -850,8 +850,14 @@ def test_frontend_assets_contain_choice_and_selector_fixes() -> None:
     assert 'attachShadow({ mode: "closed" })' in inject_js
     assert "event.source !== window.parent" in inject_js
     assert "rect.bottom < 0" in inject_js
+    assert 'createElement("spotter-overlay")' in inject_js
+    assert "all: initial !important" in inject_js
+    assert "uncheckChoiceTargets" in inject_js
     assert "rawBasePath" in shell_html
     assert "approvedAwaitingReload" in shell_html
+    assert "if (sendBtn.disabled) return;" in shell_html
+    assert "if (allowLocalJs !== prevAllow)" in shell_html
+    assert 'new EventSource("/events/" + boot.sessionId)' in shell_html
     assert "awaitingChoicesRestore" in shell_html
     assert "kind: kind || \"\"" in shell_html
     assert "changedInput.type === \"radio\" && changedInput.name" in inject_js
@@ -976,15 +982,78 @@ def test_view_cookie_auth_one_time_key_raw_secret_and_html_only(isolated_env) ->
         assert "httponly" in set_cookie
         assert "samesite=strict" in set_cookie
 
-        # One-time key cannot be reused.
-        assert client.get(launch_url).status_code == 403
+        # Reusing one-time key WITHOUT cookie is rejected (403).
+        assert httpx.get(launch_url, timeout=5.0, follow_redirects=False).status_code == 403
 
-        # Clean /view/{sid} succeeds with cookie and includes unguessable rawBasePath.
+        # Reusing one-time key WITH valid cookie redirects cleanly (303) to /view/{sid}.
+        r_reuse_cookie = client.get(launch_url)
+        assert r_reuse_cookie.status_code == 303
+        assert r_reuse_cookie.headers["location"] == f"/view/{sid}"
+
+        # Clean /view/{sid} succeeds with cookie and exposes scoped viewer_token (NOT master token).
         r_view = client.get(f"{base}/view/{sid}")
         assert r_view.status_code == 200
         bm = re.search(r'"rawBasePath": "(/raw/[^"]+/)"', r_view.text)
         assert bm is not None
         raw_base = bm.group(1)
+
+        tm = re.search(r'"token": "([^"]+)"', r_view.text)
+        assert tm is not None
+        viewer_token = tm.group(1)
+        assert viewer_token != info["token"]
+
+        # SSE accepts HttpOnly cookie directly (no ?token= needed).
+        with client.stream("GET", f"{base}/events/{sid}", timeout=5.0) as stream:
+            first_line = next(stream.iter_lines())
+            assert "event: agent_status" in first_line
+
+    # viewer_token is scoped to browser actions only; admin endpoints reject it (401).
+    viewer_headers = {"X-Spotter-Token": viewer_token}
+    assert (
+        httpx.post(
+            f"{base}/api/sessions/{sid}/feedback",
+            headers=viewer_headers,
+            json={"general_message": "viewer ok", "annotations": []},
+            timeout=5.0,
+        ).status_code
+        == 200
+    )
+    assert (
+        httpx.post(
+            f"{base}/api/sessions/{sid}/settings",
+            headers=viewer_headers,
+            json={"allow_local_js": False},
+            timeout=5.0,
+        ).status_code
+        == 200
+    )
+    assert (
+        httpx.post(
+            f"{base}/api/sessions/open",
+            headers=viewer_headers,
+            json={"path": str(html)},
+            timeout=5.0,
+        ).status_code
+        == 401
+    )
+    assert httpx.post(f"{base}/api/shutdown", headers=viewer_headers, timeout=5.0).status_code == 401
+    assert (
+        httpx.get(
+            f"{base}/api/sessions/{sid}/poll?timeout=0.1",
+            headers=viewer_headers,
+            timeout=5.0,
+        ).status_code
+        == 401
+    )
+    assert (
+        httpx.post(
+            f"{base}/api/sessions/{sid}/say",
+            headers=viewer_headers,
+            json={"message": "no"},
+            timeout=5.0,
+        ).status_code
+        == 401
+    )
 
     # rawBasePath works WITHOUT cookies (for sandboxed opaque-origin iframes).
     assert httpx.get(f"{base}{raw_base}", timeout=5.0).status_code == 200
@@ -1060,3 +1129,25 @@ def test_iteration3_bootstrap_escaping_close_timer_and_no_head_inject(isolated_e
     no_head = "<script>window[Symbol.for('spotter.injected')]=true;</script><h1>Hi</h1>"
     injected = _inject_script_into_html(no_head, "/*js*/", nonce="n1", prefer_head=True)
     assert injected.index("<script data-spotter-injected") < injected.index("<script>window")
+
+
+def test_stop_rejects_nonpositive_pid_safely(isolated_env) -> None:
+    _tmp_path, spotter_home, env = isolated_env
+    spotter_home.mkdir(parents=True, exist_ok=True)
+    daemon_json = spotter_home / "daemon.json"
+    for bad_pid in (0, -1, "oops"):
+        daemon_json.write_text(
+            json.dumps(
+                {
+                    "pid": bad_pid,
+                    "host": "127.0.0.1",
+                    "port": 1,
+                    "token": "fake",
+                }
+            ),
+            encoding="utf-8",
+        )
+        res = _run_cli(["stop"], env, timeout=5.0)
+        assert res.returncode == 0
+        assert "status: stopped" in res.stdout
+        assert not daemon_json.exists()

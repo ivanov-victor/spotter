@@ -1191,6 +1191,7 @@
       }
 
       async function handleSend() {
+        if (sendBtn.disabled) return;
         const general_message = generalInput.value.trim();
         if (!general_message && drafts.length === 0) {
           showToast(t("errorEmpty"), true);
@@ -1304,6 +1305,7 @@
       generalInput.addEventListener("keydown", (ev) => {
         if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
           ev.preventDefault();
+          if (sendBtn.disabled) return;
           handleSend();
         }
       });
@@ -1383,6 +1385,7 @@
           }
           renderChoices();
           if (userChanged && !msg.uncheckedChoice) {
+            approvedAwaitingReload = false;
             [choicesSection, approveBtn].forEach((el) => {
               if (!el) return;
               el.classList.remove("pulse-highlight");
@@ -1402,7 +1405,7 @@
         }
       });
 
-      const es = new EventSource("/events/" + boot.sessionId + "?token=" + encodeURIComponent(boot.token));
+      const es = new EventSource("/events/" + boot.sessionId);
       es.addEventListener("reload", (ev) => {
         try {
           const data = JSON.parse(ev.data);
@@ -1425,9 +1428,13 @@
       es.addEventListener("settings", (ev) => {
         try {
           const data = JSON.parse(ev.data);
+          const prevAllow = allowLocalJs;
           if (data && typeof data.script_count === "number") scriptCount = data.script_count;
           if (data && typeof data.allow_local_js === "boolean") allowLocalJs = data.allow_local_js;
           renderJsToggle();
+          if (allowLocalJs !== prevAllow) {
+            reloadIframe();
+          }
         } catch (_) {}
       });
       es.addEventListener("agent_status", (ev) => {

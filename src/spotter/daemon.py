@@ -423,6 +423,7 @@ def create_app(
     )
 
     local_shutdown_event = shutdown_event if shutdown_event is not None else asyncio.Event()
+    viewer_token = secrets.token_urlsafe(32)
     sessions: dict[str, SessionState] = {}
     launch_keys: dict[str, tuple[str, float]] = {}
     browser_sessions: set[str] = set()
@@ -464,9 +465,29 @@ def create_app(
             raise HTTPException(status_code=401, detail="Invalid or missing token")
         touch_activity()
 
-    def verify_sse_auth(request: Request, token_param: str = Query(..., alias="token")) -> None:
+    def verify_viewer_api_auth(request: Request) -> None:
         check_origin(request)
-        if not token_param or not hmac.compare_digest(token_param, token):
+        provided = request.headers.get("x-spotter-token", "")
+        if not provided or not (
+            hmac.compare_digest(provided, viewer_token) or hmac.compare_digest(provided, token)
+        ):
+            raise HTTPException(status_code=401, detail="Invalid or missing token")
+        touch_activity()
+
+    def verify_sse_auth(
+        request: Request,
+        token_param: str | None = Query(default=None, alias="token"),
+    ) -> None:
+        check_origin(request)
+        cookie_val = request.cookies.get(_VIEW_COOKIE_NAME, "")
+        has_cookie = bool(cookie_val) and any(
+            hmac.compare_digest(cookie_val, existing) for existing in browser_sessions
+        )
+        has_token = bool(token_param) and (
+            hmac.compare_digest(token_param, token)
+            or hmac.compare_digest(token_param, viewer_token)
+        )
+        if not (has_cookie or has_token):
             raise HTTPException(status_code=401, detail="Invalid or missing token")
         touch_activity()
 
@@ -706,6 +727,9 @@ def create_app(
             _prune_launch_keys()
             entry = launch_keys.pop(k, None)
             if entry is None or entry[0] != session_id or entry[1] < time.monotonic():
+                if _has_valid_viewer_auth(request):
+                    touch_activity()
+                    return RedirectResponse(url=f"/view/{session_id}", status_code=303)
                 raise HTTPException(status_code=403, detail="Invalid or expired launch key")
             browser_token = secrets.token_urlsafe(32)
             browser_sessions.add(browser_token)
@@ -730,7 +754,7 @@ def create_app(
             "rawBasePath": f"/raw/{session.session_id}/s/{session.raw_secret}/",
             "fileName": session.file_path.name,
             "filePath": str(session.file_path),
-            "token": token,
+            "token": viewer_token,
             "initialStatus": initial_status,
             "allowLocalJs": session.allow_local_js,
             "scriptCount": _read_script_count(session),
@@ -864,11 +888,6 @@ def create_app(
             if session.close_timer is not None and not session.close_timer.done():
                 session.close_timer.cancel()
                 session.close_timer = None
-            if session.close_timer is not None and not session.close_timer.done():
-                session.close_timer.cancel()
-                session.close_timer = None
-            if not session.sse_queues:
-                session.had_viewer = False
             session.pending_events = [
                 ev for ev in session.pending_events if ev.event_type != "closed"
             ]
@@ -931,7 +950,7 @@ def create_app(
             },
         )
 
-    @app.post("/api/sessions/{session_id}/settings", dependencies=[Depends(verify_api_auth)])
+    @app.post("/api/sessions/{session_id}/settings", dependencies=[Depends(verify_viewer_api_auth)])
     async def update_settings(session_id: str, req: SessionSettingsRequest) -> dict[str, Any]:
         session = get_session_or_404(session_id)
         session.allow_local_js = bool(req.allow_local_js)
@@ -943,7 +962,7 @@ def create_app(
         _broadcast(session, "settings", payload)
         return {"ok": True, **payload}
 
-    @app.post("/api/sessions/{session_id}/feedback", dependencies=[Depends(verify_api_auth)])
+    @app.post("/api/sessions/{session_id}/feedback", dependencies=[Depends(verify_viewer_api_auth)])
     async def submit_feedback(session_id: str, req: FeedbackRequest) -> dict[str, Any]:
         session = get_session_or_404(session_id)
         general_message = req.general_message.strip()
@@ -967,7 +986,7 @@ def create_app(
         session.event_signal.set()
         return {"ok": True, "batch": asdict(batch)}
 
-    @app.post("/api/sessions/{session_id}/approve", dependencies=[Depends(verify_api_auth)])
+    @app.post("/api/sessions/{session_id}/approve", dependencies=[Depends(verify_viewer_api_auth)])
     async def approve_session(session_id: str, req: ApproveRequest) -> dict[str, Any]:
         session = get_session_or_404(session_id)
         message = req.message.strip()

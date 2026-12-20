@@ -37,16 +37,16 @@
   let scrollRaf = null;
   let lastScrollSent = 0;
 
-  const host = document.createElement("div");
+  const host = document.createElement("spotter-overlay");
   host.setAttribute("data-spotter-host", "true");
-  host.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483647;";
+  host.style.cssText = "all:initial !important;display:block !important;position:fixed !important;inset:0 !important;width:100% !important;height:100% !important;margin:0 !important;padding:0 !important;border:0 !important;background:transparent !important;pointer-events:none !important;z-index:2147483647 !important;overflow:visible !important;";
   document.documentElement.appendChild(host);
 
   const shadow = host.attachShadow({ mode: "closed" });
 
   const style = document.createElement("style");
   style.textContent = `
-    :host { all: initial; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    :host { all: initial !important; display: block !important; position: fixed !important; inset: 0 !important; background: transparent !important; pointer-events: none !important; z-index: 2147483647 !important; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important; }
     .box { position: fixed; pointer-events: none; border: 2px solid #5b8cff; background: rgba(91, 140, 255, 0.12); border-radius: 4px; display: none; box-sizing: border-box; }
     .box.active-target { border-width: 2.5px; border-color: #3b82f6; background: rgba(59, 130, 246, 0.18); box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.25); }
     .box.sidebar-hl { border-color: #f59e0b; background: rgba(245, 158, 11, 0.16); }
@@ -537,22 +537,13 @@
       schedulePinRender();
     } else if (msg.type === "spotter:uncheck_choice" && msg.choice && typeof msg.choice === "object") {
       const inputs = getChoiceInputs();
-      const matched = findMatchingChoiceInput(inputs, msg.choice);
-      if (matched) {
-        matched.checked = false;
-        interactedInputs.delete(matched);
-      }
+      uncheckChoiceTargets(inputs, msg.choice);
       emitChoices(null, { synced: true });
     } else if (msg.type === "spotter:restore_choices" && Array.isArray(msg.choices)) {
       const inputs = getChoiceInputs();
       if (Array.isArray(msg.unchecked)) {
         for (const u of msg.unchecked) {
-          if (!u || typeof u !== "object") continue;
-          const unmatched = findMatchingChoiceInput(inputs, u);
-          if (unmatched) {
-            unmatched.checked = false;
-            interactedInputs.delete(unmatched);
-          }
+          uncheckChoiceTargets(inputs, u);
         }
       }
       for (const saved of msg.choices) {
@@ -652,6 +643,24 @@
     const heading = findNearestHeading(input);
     if (heading) return heading;
     return input.name || "";
+  }
+
+  function uncheckChoiceTargets(inputs, saved) {
+    if (!saved || typeof saved !== "object") return;
+    if (saved.kind === "radio" && saved.group) {
+      for (const input of inputs) {
+        if (input.type === "radio" && input.name === saved.group) {
+          input.checked = false;
+          interactedInputs.delete(input);
+        }
+      }
+      return;
+    }
+    const matched = findMatchingChoiceInput(inputs, saved);
+    if (matched) {
+      matched.checked = false;
+      interactedInputs.delete(matched);
+    }
   }
 
   function findMatchingChoiceInput(inputs, saved) {
