@@ -762,6 +762,8 @@
       let scriptCount = Number(boot.scriptCount || 0);
       let rawChoices = [];
       let dismissedChoiceKeys = new Set();
+      let pendingRestoreChoices = null;
+      let awaitingChoicesRestore = false;
       let drafts = [];
       let editingId = null;
       let agentStatus = boot.initialStatus || "offline";
@@ -1113,6 +1115,11 @@
       }
 
       function reloadIframe() {
+        if (!awaitingChoicesRestore) {
+          const active = getActiveChoices();
+          pendingRestoreChoices = active.length > 0 ? active.map((c) => Object.assign({}, c)) : null;
+        }
+        awaitingChoicesRestore = Boolean(pendingRestoreChoices && pendingRestoreChoices.length > 0);
         iframe.src = "/raw/" + boot.sessionId + "/?t=" + Date.now();
       }
 
@@ -1175,11 +1182,12 @@
             annotations: drafts.map(({ kind, quote, heading, selector, html_snippet, comment }) => ({
               kind, quote, heading, selector, html_snippet, comment
             })),
-            choices: activeChoices.map(({ question, label, value, group }) => ({
+            choices: activeChoices.map(({ question, label, value, group, kind }) => ({
               question: question || "",
               label,
               value: value || "",
-              group: group || ""
+              group: group || "",
+              kind: kind || ""
             }))
           };
           const res = await apiPost("approve", payload);
@@ -1264,6 +1272,9 @@
           postToIframe({ type: "spotter:set_lang", lang });
           postToIframe({ type: "spotter:set_picker", enabled: pickerEnabled });
           postToIframe({ type: "spotter:restore_scroll", y: savedScrollY });
+          if (pendingRestoreChoices && pendingRestoreChoices.length > 0) {
+            postToIframe({ type: "spotter:restore_choices", choices: pendingRestoreChoices });
+          }
           syncPins();
         } else if (msg.type === "spotter:scroll") {
           if (typeof msg.y === "number") {
@@ -1281,8 +1292,15 @@
           renderDrafts();
           syncPins();
         } else if (msg.type === "spotter:choices" && Array.isArray(msg.choices)) {
-          rawChoices = msg.choices;
           const userChanged = Boolean(msg.changedKey || msg.changedGroup);
+          if (awaitingChoicesRestore && !msg.restored && !userChanged) {
+            return;
+          }
+          if (msg.restored || userChanged) {
+            awaitingChoicesRestore = false;
+            pendingRestoreChoices = null;
+          }
+          rawChoices = msg.choices;
           if (msg.changedKey) {
             dismissedChoiceKeys.delete(msg.changedKey);
           }

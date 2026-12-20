@@ -36,6 +36,7 @@ class ChoiceItem(BaseModel):
     label: str
     value: str = ""
     group: str = ""
+    kind: Literal["radio", "checkbox", ""] = ""
 
 
 class SessionSettingsRequest(BaseModel):

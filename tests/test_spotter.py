@@ -33,6 +33,7 @@ def _cli_env(spotter_home: Path, **extra: str) -> dict[str, str]:
 def _run_cli(args: list[str], env: dict[str, str], timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-m", "spotter.cli", *args],
+        check=False,
         env=env,
         capture_output=True,
         text=True,
@@ -64,6 +65,7 @@ def test_cli_stdlib_only_purity() -> None:
                 "assert 'pydantic' not in sys.modules"
             ),
         ],
+        check=False,
         capture_output=True,
         text=True,
         timeout=5.0,
@@ -536,3 +538,298 @@ def test_choices_roundtrip_and_approve(isolated_env) -> None:
     assert "Selected choices (1):" in app_poll.stdout
     assert "[Security mode] Variant 1: Strict + JS toggle" in app_poll.stdout
     assert "(value: on)" not in app_poll.stdout
+
+
+def test_svg_raw_csp_and_host_rebinding_protection(isolated_env) -> None:
+    tmp_path, spotter_home, env = isolated_env
+    artifact_dir = tmp_path / "sec"
+    artifact_dir.mkdir()
+    html = artifact_dir / "index.html"
+    html.write_text("<html><body><script>window.x = 1;</script><p>Hi</p></body></html>", encoding="utf-8")
+    (artifact_dir / "diagram.svg").write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg"><script>fetch("/")</script></svg>',
+        encoding="utf-8",
+    )
+    (artifact_dir / "style.css").write_text("body { color: #000; }", encoding="utf-8")
+
+    assert _run_cli(["open", str(html), "--no-browser"], env).returncode == 0
+    info = _read_daemon_info(spotter_home)
+    sid = _session_id(html)
+    port = info["port"]
+    base = f"http://127.0.0.1:{port}"
+    headers = {"X-Spotter-Token": info["token"]}
+
+    # Static assets (.svg, .css) must enforce strict sandboxed CSP + nosniff.
+    for asset_name in ("diagram.svg", "style.css"):
+        resp = httpx.get(f"{base}/raw/{sid}/{asset_name}", timeout=5.0)
+        assert resp.status_code == 200
+        asset_csp = resp.headers["content-security-policy"]
+        assert "sandbox;" in asset_csp
+        assert "default-src 'none'" in asset_csp
+        assert "script-src 'none'" in asset_csp
+        assert "connect-src 'none'" in asset_csp
+        assert resp.headers["x-content-type-options"] == "nosniff"
+
+    # /raw/{sid}/ must include sandbox allow-scripts allow-popups + nosniff in both strict and local-JS modes.
+    for allow_js in (False, True):
+        httpx.post(
+            f"{base}/api/sessions/{sid}/settings",
+            headers=headers,
+            json={"allow_local_js": allow_js},
+            timeout=5.0,
+        )
+        raw_resp = httpx.get(f"{base}/raw/{sid}/", timeout=5.0)
+        assert raw_resp.status_code == 200
+        assert "sandbox allow-scripts allow-popups;" in raw_resp.headers["content-security-policy"]
+        assert raw_resp.headers["x-content-type-options"] == "nosniff"
+
+    # /view/{sid} must include CSP and nosniff.
+    view_resp = httpx.get(f"{base}/view/{sid}", timeout=5.0)
+    assert view_resp.status_code == 200
+    view_csp = view_resp.headers["content-security-policy"]
+    assert "default-src 'none'" in view_csp
+    assert "frame-ancestors 'none'" in view_csp
+    assert view_resp.headers["x-content-type-options"] == "nosniff"
+
+    # DNS rebinding protection: reject unexpected Host header across endpoints.
+    evil_host = {"Host": f"evil.com:{port}"}
+    assert httpx.get(f"{base}/view/{sid}", headers=evil_host, timeout=5.0).status_code == 403
+    assert httpx.get(f"{base}/api/health", headers=evil_host, timeout=5.0).status_code == 403
+    assert (
+        httpx.get(
+            f"{base}/api/sessions/{sid}/poll?timeout=0.1",
+            headers={**headers, **evil_host},
+            timeout=5.0,
+        ).status_code
+        == 403
+    )
+
+
+def test_meta_refresh_neutralization_and_body_injection(isolated_env) -> None:
+    from spotter.daemon import _inject_script_into_html
+
+    tmp_path, spotter_home, env = isolated_env
+    html = tmp_path / "refresh.html"
+    original = (
+        "<html><head>"
+        '<meta http-equiv="refresh" content="0;url=https://evil.example">'
+        '<META HTTP-EQUIV="REFRESH" CONTENT="1;url=https://evil2.example">'
+        '<meta http-equiv="&#114;efresh" content="0;url=https://evil3.example">'
+        "</head><body>"
+        '<code>&lt;meta http-equiv="refresh" content="0;url=https://safe.example"&gt;</code>'
+        "</body></html>"
+    )
+    html.write_text(original, encoding="utf-8")
+
+    assert _run_cli(["open", str(html), "--no-browser"], env).returncode == 0
+    info = _read_daemon_info(spotter_home)
+    sid = _session_id(html)
+    raw_resp = httpx.get(f"http://127.0.0.1:{info['port']}/raw/{sid}/", timeout=5.0)
+    assert raw_resp.status_code == 200
+    assert raw_resp.text.count("<!-- spotter: blocked meta refresh -->") == 3
+    assert "https://evil.example" not in raw_resp.text
+    assert "https://evil2.example" not in raw_resp.text
+    assert "https://evil3.example" not in raw_resp.text
+    assert "&lt;meta http-equiv=&quot;refresh&quot;" in raw_resp.text or '&lt;meta http-equiv="refresh"' in raw_resp.text
+    assert html.read_text(encoding="utf-8") == original
+
+    # _inject_script_into_html must ignore </body> inside comments, <script>, and <textarea>.
+    commented = "<html><body><p>hi</p></body><!-- </body> --></html>"
+    res_comment = _inject_script_into_html(commented, "/*js*/", nonce="abc")
+    assert res_comment.index("<script data-spotter-injected") < res_comment.index("</body><!-- </body> -->")
+
+    in_script = '<html><body><script>const s = "</body>";</script></body></html>'
+    res_script = _inject_script_into_html(in_script, "/*js*/", nonce="abc")
+    assert res_script.index('const s = "</body>";</script>') < res_script.index("<script data-spotter-injected")
+
+    in_textarea = "<html><body><textarea></body></textarea><p>end</p>"
+    res_ta = _inject_script_into_html(in_textarea, "/*js*/", nonce="abc")
+    assert res_ta.index("</textarea><p>end</p>") < res_ta.index("<script data-spotter-injected")
+
+
+def test_poll_client_disconnect_does_not_lose_feedback(isolated_env) -> None:
+    tmp_path, spotter_home, env = isolated_env
+    html = tmp_path / "disconnect.html"
+    html.write_text("<html><body><h1>Disconnect</h1></body></html>", encoding="utf-8")
+    assert _run_cli(["open", str(html), "--no-browser"], env).returncode == 0
+
+    info = _read_daemon_info(spotter_home)
+    sid = _session_id(html)
+    base = f"http://127.0.0.1:{info['port']}"
+    headers = {"X-Spotter-Token": info["token"]}
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "spotter.cli", "poll", str(html), "--timeout", "0"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    time.sleep(0.25)
+    proc.terminate()
+    proc.wait(timeout=5.0)
+    time.sleep(0.3)
+
+    fb = httpx.post(
+        f"{base}/api/sessions/{sid}/feedback",
+        headers=headers,
+        json={"general_message": "Survives disconnect", "annotations": []},
+        timeout=5.0,
+    )
+    assert fb.status_code == 200
+
+    poll_res = _run_cli(["poll", str(html), "--timeout", "2"], env, timeout=5.0)
+    assert poll_res.returncode == 0, poll_res.stderr
+    assert "status: feedback" in poll_res.stdout
+    assert "Survives disconnect" in poll_res.stdout
+
+
+def test_checkbox_group_merge_and_radio_merge(isolated_env) -> None:
+    tmp_path, spotter_home, env = isolated_env
+    html = tmp_path / "cb_merge.html"
+    html.write_text("<html><body><h1>Choices</h1></body></html>", encoding="utf-8")
+    assert _run_cli(["open", str(html), "--no-browser"], env).returncode == 0
+
+    info = _read_daemon_info(spotter_home)
+    sid = _session_id(html)
+    base = f"http://127.0.0.1:{info['port']}"
+    headers = {"X-Spotter-Token": info["token"]}
+
+    r1 = httpx.post(
+        f"{base}/api/sessions/{sid}/approve",
+        headers=headers,
+        json={
+            "message": "",
+            "annotations": [],
+            "choices": [
+                {"kind": "checkbox", "group": "features", "question": "Features", "label": "Auth", "value": "auth"},
+                {"kind": "checkbox", "group": "features", "question": "Features", "label": "Cache", "value": "cache"},
+                {"kind": "radio", "group": "plan", "question": "Plan", "label": "Basic", "value": "basic"},
+            ],
+        },
+        timeout=5.0,
+    )
+    assert r1.status_code == 200
+
+    r2 = httpx.post(
+        f"{base}/api/sessions/{sid}/approve",
+        headers=headers,
+        json={
+            "message": "",
+            "annotations": [],
+            "choices": [
+                {"kind": "checkbox", "group": "features", "question": "Features", "label": "Metrics", "value": "metrics"},
+                {"kind": "radio", "group": "plan", "question": "Plan", "label": "Pro", "value": "pro"},
+            ],
+        },
+        timeout=5.0,
+    )
+    assert r2.status_code == 200
+
+    poll_res = _run_cli(["poll", str(html), "--timeout", "2", "--json"], env)
+    assert poll_res.returncode == 0
+    choices = json.loads(poll_res.stdout)["choices"]
+    labels = [c["label"] for c in choices]
+    assert "Auth" in labels
+    assert "Cache" in labels
+    assert "Metrics" in labels
+    assert "Pro" in labels
+    assert "Basic" not in labels
+    assert len(choices) == 4
+
+
+def test_repeat_open_broadcasts_reload_on_file_change(tmp_path: Path) -> None:
+    spotter_home = tmp_path / "spotter_home"
+    env = _cli_env(spotter_home, SPOTTER_WATCH_INTERVAL="60")
+    html = tmp_path / "reload.html"
+    html.write_text("<html><body><h1>v1</h1></body></html>", encoding="utf-8")
+
+    try:
+        assert _run_cli(["open", str(html), "--no-browser"], env).returncode == 0
+        info = _read_daemon_info(spotter_home)
+        sid = _session_id(html)
+        base = f"http://127.0.0.1:{info['port']}"
+
+        events_seen: list[str] = []
+
+        def _listen_sse() -> None:
+            with httpx.stream("GET", f"{base}/events/{sid}?token={info['token']}", timeout=5.0) as stream:
+                for line in stream.iter_lines():
+                    if line:
+                        events_seen.append(line)
+                    if "event: reload" in line:
+                        break
+
+        t = threading.Thread(target=_listen_sse, daemon=True)
+        t.start()
+        time.sleep(0.2)
+
+        html.write_text("<html><body><h1>v2 updated</h1></body></html>", encoding="utf-8")
+        assert _run_cli(["open", str(html), "--no-browser"], env).returncode == 0
+        t.join(timeout=3.0)
+
+        assert any("event: reload" in line for line in events_seen)
+    finally:
+        _run_cli(["stop"], env, timeout=5.0)
+
+
+def test_stop_does_not_kill_reused_pid(isolated_env) -> None:
+    _tmp_path, spotter_home, env = isolated_env
+    unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        spotter_home.mkdir(parents=True, exist_ok=True)
+        daemon_json = spotter_home / "daemon.json"
+        daemon_json.write_text(
+            json.dumps(
+                {
+                    "pid": unrelated.pid,
+                    "host": "127.0.0.1",
+                    "port": 1,
+                    "token": "fake-token",
+                    "started_at": int(time.time()),
+                }
+            ),
+            encoding="utf-8",
+        )
+        res = _run_cli(["stop"], env, timeout=5.0)
+        assert res.returncode == 0
+        assert "status: stopped" in res.stdout
+        assert not daemon_json.exists()
+        assert unrelated.poll() is None
+    finally:
+        unrelated.terminate()
+        unrelated.wait(timeout=3.0)
+
+
+def test_cli_ignores_system_proxy(tmp_path: Path) -> None:
+    spotter_home = tmp_path / "spotter_home"
+    env = _cli_env(
+        spotter_home,
+        HTTP_PROXY="http://127.0.0.1:1",
+        http_proxy="http://127.0.0.1:1",
+        ALL_PROXY="http://127.0.0.1:1",
+        all_proxy="http://127.0.0.1:1",
+        NO_PROXY="",
+        no_proxy="",
+    )
+    html = tmp_path / "proxy.html"
+    html.write_text("<html><body><h1>Proxy test</h1></body></html>", encoding="utf-8")
+
+    open_res = _run_cli(["open", str(html), "--no-browser"], env)
+    assert open_res.returncode == 0, open_res.stderr
+    stop_res = _run_cli(["stop"], env)
+    assert stop_res.returncode == 0, stop_res.stderr
+
+
+def test_frontend_assets_contain_choice_and_selector_fixes() -> None:
+    assets = Path(__file__).resolve().parent.parent / "src" / "spotter" / "assets"
+    inject_js = (assets / "inject.js").read_text(encoding="utf-8")
+    shell_html = (assets / "shell.html").read_text(encoding="utf-8")
+
+    assert "depth < 64" in inject_js
+    assert 'if (cur === document.body)' in inject_js
+    assert "spotter:restore_choices" in inject_js
+    assert "spotter:restore_choices" in shell_html
+    assert "awaitingChoicesRestore" in shell_html
+    assert "kind: kind || \"\"" in shell_html
+    assert "changedInput.type === \"radio\" && changedInput.name" in inject_js

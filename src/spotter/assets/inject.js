@@ -159,10 +159,14 @@
     const parts = [];
     let cur = el;
     let depth = 0;
-    while (cur && cur.nodeType === Node.ELEMENT_NODE && cur !== document.documentElement && depth < 4) {
+    while (cur && cur.nodeType === Node.ELEMENT_NODE && cur !== document.documentElement && depth < 64) {
       const tag = cur.tagName.toLowerCase();
       if (cur.id && document.querySelectorAll("#" + CSS.escape(cur.id)).length === 1) {
         parts.unshift("#" + CSS.escape(cur.id));
+        break;
+      }
+      if (cur === document.body) {
+        parts.unshift("body");
         break;
       }
       let part = tag;
@@ -174,6 +178,13 @@
         }
       }
       parts.unshift(part);
+      if (parts.length >= 2) {
+        try {
+          if (document.querySelectorAll(parts.join(" > ")).length === 1) {
+            break;
+          }
+        } catch (_) {}
+      }
       cur = parent;
       depth += 1;
     }
@@ -508,6 +519,50 @@
     } else if (msg.type === "spotter:sync_pins" && Array.isArray(msg.pins)) {
       pins = msg.pins;
       schedulePinRender();
+    } else if (msg.type === "spotter:restore_choices" && Array.isArray(msg.choices)) {
+      const inputs = getChoiceInputs();
+      for (const saved of msg.choices) {
+        if (!saved || typeof saved !== "object") continue;
+        let matched = null;
+        if (saved.inputId) {
+          matched = inputs.find(
+            (input) => input.id === saved.inputId && (!saved.kind || input.type === saved.kind)
+          ) || null;
+        }
+        if (!matched && saved.group && saved.value && String(saved.value).toLowerCase() !== "on") {
+          matched = inputs.find(
+            (input) =>
+              input.type === (saved.kind || input.type) &&
+              input.name === saved.group &&
+              input.value === saved.value
+          ) || null;
+        }
+        if (!matched) {
+          matched = inputs.find(
+            (input) =>
+              (!saved.kind || input.type === saved.kind) &&
+              (input.name || "") === (saved.group || "") &&
+              extractChoiceQuestion(input) === (saved.question || "") &&
+              extractChoiceLabel(input) === (saved.label || "")
+          ) || null;
+        }
+        if (!matched) {
+          matched = inputs.find(
+            (input) =>
+              (!saved.kind || input.type === saved.kind) &&
+              extractChoiceQuestion(input) === (saved.question || "") &&
+              extractChoiceLabel(input) === (saved.label || "")
+          ) || null;
+        }
+        if (matched) {
+          matched.checked = true;
+          interactedInputs.add(matched);
+          if (matched.name) {
+            interactedGroups.add(matched.name);
+          }
+        }
+      }
+      emitChoices(null, { restored: true });
     } else if (msg.type === "spotter:highlight") {
       if (!msg.selector) {
         sidebarHighlightEl = null;
@@ -595,13 +650,35 @@
     return input.name || "";
   }
 
+  function getChoiceInputs() {
+    return Array.from(document.querySelectorAll('input[type="radio"], input[type="checkbox"]')).filter(
+      (input) =>
+        !host.contains(input) &&
+        !input.hasAttribute("data-spotter-ignore") &&
+        !input.closest("[data-spotter-ignore]")
+    );
+  }
+
+  function buildChoiceKey(input, idx, question, label) {
+    const group = input.name || "";
+    if (input.type === "radio" && group) {
+      return "radio:" + group + ":" + question;
+    }
+    if (input.id) {
+      return "item:id:" + input.id;
+    }
+    const val = (input.value || "").trim();
+    if (val && val.toLowerCase() !== "on") {
+      return "item:" + input.type + ":" + group + ":" + val + ":" + question + ":" + label;
+    }
+    return "item:" + input.type + ":" + group + ":" + idx + ":" + label;
+  }
+
   function collectChoices() {
-    const inputs = Array.from(document.querySelectorAll('input[type="radio"], input[type="checkbox"]'));
+    const inputs = getChoiceInputs();
     const out = [];
     for (let i = 0; i < inputs.length; i += 1) {
       const input = inputs[i];
-      if (host.contains(input)) continue;
-      if (input.hasAttribute("data-spotter-ignore") || input.closest("[data-spotter-ignore]")) continue;
       if (!input.checked) continue;
       const shouldInclude =
         isExplicitSpotterChoice(input) ||
@@ -613,23 +690,33 @@
       const question = extractChoiceQuestion(input);
       const label = extractChoiceLabel(input);
       const value = input.value || "";
-      const key = input.type === "radio" && group
-        ? "radio:" + group + ":" + question
-        : "item:" + (input.id || (group + ":" + i + ":" + label));
-      out.push({ key, group, question, label, value });
+      const kind = input.type;
+      const inputId = input.id || "";
+      const key = buildChoiceKey(input, i, question, label);
+      out.push({ key, kind, inputId, group, question, label, value });
     }
     return out;
   }
 
-  function emitChoices(changedInput) {
-    const changedKey = changedInput && changedInput.type === "radio" && changedInput.name
-      ? "radio:" + changedInput.name + ":" + extractChoiceQuestion(changedInput)
-      : null;
+  function emitChoices(changedInput, opts) {
+    let changedKey = null;
+    let changedGroup = null;
+    if (changedInput) {
+      const inputs = getChoiceInputs();
+      const idx = inputs.indexOf(changedInput);
+      const question = extractChoiceQuestion(changedInput);
+      const label = extractChoiceLabel(changedInput);
+      changedKey = buildChoiceKey(changedInput, idx, question, label);
+      if (changedInput.type === "radio" && changedInput.name) {
+        changedGroup = changedInput.name;
+      }
+    }
     postToShell({
       type: "spotter:choices",
       choices: collectChoices(),
-      changedGroup: changedInput && changedInput.name ? changedInput.name : null,
-      changedKey
+      changedGroup,
+      changedKey,
+      restored: Boolean(opts && opts.restored)
     });
   }
 

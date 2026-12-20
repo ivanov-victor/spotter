@@ -48,6 +48,9 @@ def _read_daemon_info() -> dict[str, Any] | None:
     return data
 
 
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _http_json(
     method: str,
     url: str,
@@ -66,7 +69,7 @@ def _http_json(
 
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8")
             return resp.status, json.loads(raw) if raw else {}
     except urllib.error.HTTPError as exc:
@@ -84,7 +87,7 @@ def _is_daemon_healthy(info: dict[str, Any], timeout: float = 0.5) -> bool:
         status, data = _http_json("GET", url, timeout=timeout)
     except (urllib.error.URLError, OSError, ValueError):
         return False
-    return status == 200 and data.get("ok") is True
+    return status == 200 and data.get("ok") is True and data.get("pid") == info.get("pid")
 
 
 def _ensure_daemon() -> dict[str, Any]:
@@ -107,8 +110,7 @@ def _ensure_daemon() -> dict[str, Any]:
             if existing is not None and _is_daemon_healthy(existing, timeout=0.5):
                 return existing
 
-            log_handle = open(log_path, "ab")
-            try:
+            with open(log_path, "ab") as log_handle:
                 proc = subprocess.Popen(
                     [sys.executable, "-m", "spotter.daemon"],
                     start_new_session=True,
@@ -117,8 +119,6 @@ def _ensure_daemon() -> dict[str, Any]:
                     stderr=log_handle,
                     close_fds=True,
                 )
-            finally:
-                log_handle.close()
 
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
@@ -337,6 +337,20 @@ def _is_pid_alive(pid: int) -> bool:
     return True
 
 
+def _is_spotter_daemon_pid(pid: int) -> bool:
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0 and "spotter.daemon" in proc.stdout
+
+
 def _cmd_stop(_args: argparse.Namespace) -> int:
     info = _read_daemon_info()
     if info is None:
@@ -344,19 +358,27 @@ def _cmd_stop(_args: argparse.Namespace) -> int:
         return 0
 
     pid = int(info["pid"])
-    with contextlib.suppress(urllib.error.URLError, OSError, ValueError):
-        _http_json(
-            "POST",
-            f"{_base_url(info)}/api/shutdown",
-            token=info["token"],
-            timeout=1.5,
-        )
+    verified_daemon = _is_daemon_healthy(info, timeout=0.5)
+    if verified_daemon:
+        with contextlib.suppress(urllib.error.URLError, OSError, ValueError):
+            _http_json(
+                "POST",
+                f"{_base_url(info)}/api/shutdown",
+                token=info["token"],
+                timeout=1.5,
+            )
 
-    deadline = time.monotonic() + 1.5
-    while time.monotonic() < deadline and _is_pid_alive(pid):
-        time.sleep(0.05)
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and _is_pid_alive(pid):
+            time.sleep(0.05)
 
-    if _is_pid_alive(pid):
+        if _is_pid_alive(pid):
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGTERM)
+            term_deadline = time.monotonic() + 1.5
+            while time.monotonic() < term_deadline and _is_pid_alive(pid):
+                time.sleep(0.05)
+    elif _is_pid_alive(pid) and _is_spotter_daemon_pid(pid):
         with contextlib.suppress(OSError):
             os.kill(pid, signal.SIGTERM)
         term_deadline = time.monotonic() + 1.5
@@ -414,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
         return int(args.func(args))
     except BrokenPipeError:
         return 0
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

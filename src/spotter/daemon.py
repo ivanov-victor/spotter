@@ -8,7 +8,6 @@ import hashlib
 import hmac
 import json
 import os
-import re
 import secrets
 import socket
 import time
@@ -22,7 +21,13 @@ from typing import Any
 
 import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    StreamingResponse,
+)
 
 from spotter.models import (
     AgentMessage,
@@ -56,7 +61,16 @@ ALLOWED_ASSET_EXTENSIONS: frozenset[str] = frozenset(
     }
 )
 
-_BODY_CLOSE_RE = re.compile(r"</body>", re.IGNORECASE)
+_SAFE_CDATA_ELEMENTS = (
+    "script",
+    "style",
+    "textarea",
+    "title",
+    "xmp",
+    "iframe",
+    "noembed",
+    "noframes",
+)
 
 
 def get_spotter_home() -> Path:
@@ -102,11 +116,12 @@ class _ArtifactScriptCounter(HTMLParser):
             self.count += 1
         for name, value in attrs:
             lower_name = name.lower()
-            if lower_name.startswith("on"):
+            if lower_name.startswith("on") or (
+                lower_name in ("href", "src", "action")
+                and value
+                and value.strip().lower().startswith("javascript:")
+            ):
                 self.count += 1
-            elif lower_name in ("href", "src", "action") and value:
-                if value.strip().lower().startswith("javascript:"):
-                    self.count += 1
 
 
 def count_artifact_scripts(html_text: str) -> int:
@@ -118,6 +133,90 @@ def count_artifact_scripts(html_text: str) -> int:
     return parser.count
 
 
+def _compute_line_starts(text: str) -> list[int]:
+    """Return starting character offsets for each 1-indexed line in text."""
+    starts = [0]
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        offset += len(line)
+        starts.append(offset)
+    return starts
+
+
+class _MetaRefreshLocator(HTMLParser):
+    """Locate <meta http-equiv="refresh"> start tags outside comments/CDATA."""
+
+    CDATA_CONTENT_ELEMENTS = _SAFE_CDATA_ELEMENTS
+
+    def __init__(self, html_text: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self._html_text = html_text
+        self._line_starts = _compute_line_starts(html_text)
+        self.spans: list[tuple[int, int]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._inspect(tag, attrs)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self._inspect(tag, attrs)
+
+    def _inspect(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "meta":
+            return
+        is_refresh = any(
+            name.lower() == "http-equiv" and (value or "").strip().lower() == "refresh"
+            for name, value in attrs
+        )
+        if not is_refresh:
+            return
+        raw_tag = self.get_starttag_text()
+        if not raw_tag:
+            return
+        lineno, col = self.getpos()
+        if lineno < 1 or lineno > len(self._line_starts):
+            return
+        start = self._line_starts[lineno - 1] + col
+        end = start + len(raw_tag)
+        if self._html_text[start:end] == raw_tag:
+            self.spans.append((start, end))
+
+
+def _neutralize_meta_refresh(html_text: str) -> str:
+    """Neutralize <meta http-equiv='refresh'> tags without touching disk files."""
+    locator = _MetaRefreshLocator(html_text)
+    with contextlib.suppress(Exception):
+        locator.feed(html_text)
+        locator.close()
+    if not locator.spans:
+        return html_text
+    rendered = html_text
+    for start, end in reversed(locator.spans):
+        rendered = f"{rendered[:start]}<!-- spotter: blocked meta refresh -->{rendered[end:]}"
+    return rendered
+
+
+class _BodyCloseLocator(HTMLParser):
+    """Find the last real </body> closing tag outside comments and CDATA elements."""
+
+    CDATA_CONTENT_ELEMENTS = _SAFE_CDATA_ELEMENTS
+
+    def __init__(self, html_text: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self._html_text = html_text
+        self._line_starts = _compute_line_starts(html_text)
+        self.last_body_close: int | None = None
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() != "body":
+            return
+        lineno, col = self.getpos()
+        if lineno < 1 or lineno > len(self._line_starts):
+            return
+        offset = self._line_starts[lineno - 1] + col
+        if self._html_text[offset : offset + 7].lower() == "</body>":
+            self.last_body_close = offset
+
+
 def _build_artifact_csp(port: int, *, allow_local_js: bool, nonce: str | None) -> str:
     """Build local-only CSP for sandboxed iframe (explicit loopback origins, not 'self')."""
     local_origins = f"http://127.0.0.1:{port} http://localhost:{port}"
@@ -126,6 +225,7 @@ def _build_artifact_csp(port: int, *, allow_local_js: bool, nonce: str | None) -
     else:
         script_src = f"script-src 'nonce-{nonce}'"
     return (
+        "sandbox allow-scripts allow-popups; "
         "default-src 'none'; "
         f"style-src {local_origins} 'unsafe-inline'; "
         f"img-src {local_origins} data:; "
@@ -139,6 +239,41 @@ def _build_artifact_csp(port: int, *, allow_local_js: bool, nonce: str | None) -
     )
 
 
+def _build_asset_csp(port: int) -> str:
+    """Build strict sandboxed CSP for static assets (including .svg)."""
+    local_origins = f"http://127.0.0.1:{port} http://localhost:{port}"
+    return (
+        "sandbox; "
+        "default-src 'none'; "
+        "script-src 'none'; "
+        "connect-src 'none'; "
+        "style-src 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "font-src 'self' data:; "
+        "object-src 'none'; "
+        "base-uri 'none'; "
+        "form-action 'none'; "
+        f"frame-ancestors {local_origins};"
+    )
+
+
+def _build_shell_csp(port: int) -> str:
+    """Build CSP for the trusted /view/{session_id} review shell."""
+    local_origins = f"http://127.0.0.1:{port} http://localhost:{port}"
+    return (
+        "default-src 'none'; "
+        "script-src 'unsafe-inline'; "
+        "style-src 'unsafe-inline'; "
+        f"connect-src {local_origins}; "
+        f"frame-src {local_origins}; "
+        "img-src 'self' data:; "
+        "base-uri 'none'; "
+        "form-action 'none'; "
+        "object-src 'none'; "
+        "frame-ancestors 'none';"
+    )
+
+
 def _merge_choices(events: list[PollEvent]) -> list[dict[str, Any]]:
     """Merge selected choices across events, keeping latest pick per radio group."""
     merged: list[dict[str, Any]] = []
@@ -149,10 +284,13 @@ def _merge_choices(events: list[PollEvent]) -> list[dict[str, Any]]:
             question = (choice.get("question") or "").strip()
             label = (choice.get("label") or "").strip()
             value = (choice.get("value") or "").strip()
+            kind = (choice.get("kind") or "").strip().lower()
             if not label:
                 continue
             key: tuple[str, ...]
-            if group:
+            if kind == "checkbox":
+                key = ("checkbox", group, question, label, value)
+            elif group:
                 key = ("group", group, question)
             else:
                 key = ("item", question, label, value)
@@ -165,16 +303,26 @@ def _merge_choices(events: list[PollEvent]) -> list[dict[str, Any]]:
 
 
 def _inject_script_into_html(html_text: str, script_js: str, *, nonce: str | None = None) -> str:
-    """Inline inject.js into HTML before the last </body> tag or at EOF."""
+    """Inline inject.js into HTML before the last real </body> tag or at EOF."""
     safe_js = script_js.replace("</script", "<\\/script")
     nonce_attr = f' nonce="{nonce}"' if nonce else ""
     tag = f"<script data-spotter-injected{nonce_attr}>\n{safe_js}\n</script>"
-    matches = list(_BODY_CLOSE_RE.finditer(html_text))
-    if matches:
-        last_match = matches[-1]
-        idx = last_match.start()
+    locator = _BodyCloseLocator(html_text)
+    with contextlib.suppress(Exception):
+        locator.feed(html_text)
+        locator.close()
+    if locator.last_body_close is not None:
+        idx = locator.last_body_close
         return f"{html_text[:idx]}{tag}\n{html_text[idx:]}"
     return f"{html_text}\n{tag}\n"
+
+
+async def _wait_for_disconnect(request: Request) -> None:
+    """Wait until the ASGI server signals client disconnect."""
+    while True:
+        message = await request.receive()
+        if message.get("type") == "http.disconnect":
+            return
 
 
 def _broadcast(session: SessionState, event_name: str, payload: dict[str, Any]) -> None:
@@ -214,6 +362,7 @@ def create_app(
     sessions: dict[str, SessionState] = {}
     last_activity: dict[str, float] = {"ts": time.monotonic()}
     allowed_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+    allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
 
     def touch_activity() -> None:
         last_activity["ts"] = time.monotonic()
@@ -345,11 +494,14 @@ def create_app(
                 continue
             has_viewers = any(len(s.sse_queues) > 0 for s in sessions.values())
             has_pollers = any(s.active_poll_id is not None for s in sessions.values())
-            if not has_viewers and not has_pollers:
-                if (time.monotonic() - last_activity["ts"]) > resolved_idle_timeout:
-                    if shutdown_callback is not None:
-                        shutdown_callback()
-                    return
+            if (
+                not has_viewers
+                and not has_pollers
+                and (time.monotonic() - last_activity["ts"]) > resolved_idle_timeout
+            ):
+                if shutdown_callback is not None:
+                    shutdown_callback()
+                return
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -366,6 +518,13 @@ def create_app(
             await asyncio.gather(watcher_task, idle_task, return_exceptions=True)
 
     app = FastAPI(title="Spotter Daemon", lifespan=lifespan)
+
+    @app.middleware("http")
+    async def validate_host(request: Request, call_next: Callable[[Request], Any]) -> Any:
+        host = request.headers.get("host", "").strip().lower()
+        if host not in allowed_hosts:
+            return JSONResponse({"detail": "Forbidden host"}, status_code=403)
+        return await call_next(request)
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
@@ -389,6 +548,14 @@ def create_app(
             )
             sessions[sid] = session
         else:
+            changed = (
+                session.last_mtime_ns is not None
+                and session.last_size is not None
+                and (
+                    stat_result.st_mtime_ns != session.last_mtime_ns
+                    or stat_result.st_size != session.last_size
+                )
+            )
             session.file_path = resolved
             session.last_mtime_ns = stat_result.st_mtime_ns
             session.last_size = stat_result.st_size
@@ -397,6 +564,16 @@ def create_app(
             ]
             if not session.pending_events:
                 session.event_signal.clear()
+            if changed and session.sse_queues:
+                _broadcast(
+                    session,
+                    "reload",
+                    {
+                        "ts": time.time(),
+                        "script_count": _read_script_count(session),
+                        "allow_local_js": session.allow_local_js,
+                    },
+                )
 
         return {
             "session_id": sid,
@@ -423,7 +600,14 @@ def create_app(
         }
         bootstrap_json = json.dumps(bootstrap, ensure_ascii=False).replace("</", "<\\/")
         rendered = shell_html.replace("__SPOTTER_BOOTSTRAP_DATA__", bootstrap_json, 1)
-        return HTMLResponse(content=rendered, headers={"Cache-Control": "no-store"})
+        return HTMLResponse(
+            content=rendered,
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Security-Policy": _build_shell_csp(port),
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     @app.get("/raw/{session_id}")
     async def raw_redirect(session_id: str, request: Request) -> RedirectResponse:
@@ -438,6 +622,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="Artifact file not found on disk")
 
         html_text = session.file_path.read_text(encoding="utf-8", errors="replace")
+        html_text = _neutralize_meta_refresh(html_text)
         inject_js = (ASSETS_DIR / "inject.js").read_text(encoding="utf-8")
         nonce = None if session.allow_local_js else secrets.token_urlsafe(16)
         rendered = _inject_script_into_html(html_text, inject_js, nonce=nonce)
@@ -446,6 +631,7 @@ def create_app(
             content=rendered,
             headers={
                 "Content-Security-Policy": csp,
+                "X-Content-Type-Options": "nosniff",
                 "Cache-Control": "no-store",
             },
         )
@@ -475,7 +661,8 @@ def create_app(
             path=candidate,
             headers={
                 "Cache-Control": "no-store",
-                "Content-Security-Policy": "frame-ancestors 'self';",
+                "Content-Security-Policy": _build_asset_csp(port),
+                "X-Content-Type-Options": "nosniff",
             },
         )
 
@@ -522,7 +709,7 @@ def create_app(
                     try:
                         event_name, payload = await asyncio.wait_for(queue.get(), timeout=15.0)
                         yield _format_sse(event_name, payload)
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         yield ": ping\n\n"
             finally:
                 session.sse_queues.discard(queue)
@@ -603,7 +790,11 @@ def create_app(
         return {"ok": True, "batch": asdict(batch)}
 
     @app.get("/api/sessions/{session_id}/poll", dependencies=[Depends(verify_api_auth)])
-    async def poll_session(session_id: str, timeout: float = 75.0) -> dict[str, Any]:
+    async def poll_session(
+        session_id: str,
+        request: Request,
+        timeout: float = 75.0,
+    ) -> dict[str, Any]:
         session = get_session_or_404(session_id)
 
         if session.active_poll_id is not None:
@@ -616,10 +807,14 @@ def create_app(
         session.active_poll_id = poll_id
         session.poll_cancel_events[poll_id] = cancel_event
         broadcast_status(session)
+        disconnect_task: asyncio.Task[None] | None = None
 
         try:
             if cancel_event.is_set():
                 return {"status": "superseded", "file": str(session.file_path)}
+
+            if await request.is_disconnected():
+                return {"status": "disconnected", "file": str(session.file_path)}
 
             immediate = drain_pending_events(session)
             if immediate is not None:
@@ -627,8 +822,12 @@ def create_app(
 
             wait_timeout = None if timeout <= 0 else timeout
             deadline = None if wait_timeout is None else (time.monotonic() + wait_timeout)
+            disconnect_task = asyncio.create_task(_wait_for_disconnect(request))
 
             while True:
+                if disconnect_task.done():
+                    return {"status": "disconnected", "file": str(session.file_path)}
+
                 if cancel_event.is_set():
                     return {"status": "superseded", "file": str(session.file_path)}
 
@@ -643,8 +842,8 @@ def create_app(
                 event_wait = asyncio.create_task(session.event_signal.wait())
                 cancel_wait = asyncio.create_task(cancel_event.wait())
                 try:
-                    done, pending = await asyncio.wait(
-                        {event_wait, cancel_wait},
+                    done, _pending = await asyncio.wait(
+                        {event_wait, cancel_wait, disconnect_task},
                         timeout=remaining,
                         return_when=asyncio.FIRST_COMPLETED,
                     )
@@ -654,12 +853,19 @@ def create_app(
                             task.cancel()
                     await asyncio.gather(event_wait, cancel_wait, return_exceptions=True)
 
-                if not done:
-                    return {"status": "waiting", "file": str(session.file_path)}
+                if disconnect_task.done():
+                    return {"status": "disconnected", "file": str(session.file_path)}
 
                 if cancel_event.is_set():
                     return {"status": "superseded", "file": str(session.file_path)}
+
+                if not done:
+                    return {"status": "waiting", "file": str(session.file_path)}
         finally:
+            if disconnect_task is not None:
+                if not disconnect_task.done():
+                    disconnect_task.cancel()
+                await asyncio.gather(disconnect_task, return_exceptions=True)
             session.poll_cancel_events.pop(poll_id, None)
             if session.active_poll_id == poll_id:
                 session.active_poll_id = None
@@ -750,13 +956,11 @@ def run_daemon() -> None:
     try:
         asyncio.run(server.serve(sockets=[sock]))
     finally:
-        try:
+        with contextlib.suppress(OSError, ValueError, AttributeError):
             if info_path.exists():
                 existing = json.loads(info_path.read_text(encoding="utf-8"))
                 if existing.get("pid") == os.getpid():
                     info_path.unlink()
-        except Exception:
-            pass
         with contextlib.suppress(OSError):
             sock.close()
 
