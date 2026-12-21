@@ -4,6 +4,8 @@ Local CLI and browser review shell for HTML artifacts (plans, architecture diagr
 
 ## Installation
 
+Requires **macOS** or **Linux** (POSIX `fcntl` and `ps`).
+
 ```bash
 uv tool install -e .
 ```

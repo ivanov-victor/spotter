@@ -8,6 +8,7 @@
     enumerable: false
   });
   const _parentPostMessage = window.parent.postMessage.bind(window.parent);
+  const _channelToken = "__SPOTTER_CHANNEL_TOKEN__";
 
   const I18N = {
     en: {
@@ -35,6 +36,7 @@
   let lastMouseX = null;
   let lastMouseY = null;
   let scrollRaf = null;
+  let scrollFlushTimer = null;
   let lastScrollSent = 0;
 
   const host = document.createElement("spotter-overlay");
@@ -119,7 +121,7 @@
   }
 
   function postToShell(msg) {
-    _parentPostMessage(msg, "*");
+    _parentPostMessage(Object.assign({ _spotterChannel: _channelToken }, msg), "*");
   }
 
   function normalizeText(raw, limit) {
@@ -167,7 +169,7 @@
     let cur = el;
     let depth = 0;
     while (cur && cur.nodeType === Node.ELEMENT_NODE && cur !== document.documentElement && depth < 64) {
-      const tag = cur.tagName.toLowerCase();
+      const tag = CSS.escape(cur.tagName.toLowerCase());
       if (cur.id && document.querySelectorAll("#" + CSS.escape(cur.id)).length === 1) {
         parts.unshift("#" + CSS.escape(cur.id));
         break;
@@ -200,10 +202,17 @@
 
   function findNearestHeading(el) {
     if (!el) return "";
+    if (el.matches && el.matches("h1, h2, h3")) {
+      return normalizeText(el.innerText || el.textContent, 120);
+    }
+    if (el.querySelector) {
+      const inner = el.querySelector("h1, h2, h3");
+      if (inner) return normalizeText(inner.innerText || inner.textContent, 120);
+    }
     const headings = Array.from(document.querySelectorAll("h1, h2, h3"));
     let nearest = "";
     for (const h of headings) {
-      if (h === el || h.contains(el)) {
+      if (h === el || h.contains(el) || el.contains(h)) {
         return normalizeText(h.innerText || h.textContent, 120);
       }
       const pos = h.compareDocumentPosition(el);
@@ -411,7 +420,42 @@
 
   document.addEventListener("click", (ev) => {
     if (ev.composedPath().includes(host)) return;
-    if (!pickerEnabled && !ev.altKey) return;
+    if (pendingDraft) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (popTextarea.value.trim()) {
+        popTextarea.focus();
+        popover.style.borderColor = "#5b8cff";
+        setTimeout(() => { popover.style.borderColor = ""; }, 400);
+      } else {
+        closePopover();
+      }
+      return;
+    }
+    if (!pickerEnabled && !ev.altKey) {
+      const link = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
+      if (link) {
+        const rawHref = (link.getAttribute("href") || "").trim();
+        if (!rawHref || rawHref.startsWith("#")) return;
+        try {
+          const url = new URL(rawHref, window.location.href);
+          if (url.protocol === "http:" || url.protocol === "https:") {
+            if (
+              url.origin === window.location.origin &&
+              url.pathname === window.location.pathname &&
+              url.search === window.location.search &&
+              url.hash
+            ) {
+              return;
+            }
+            ev.preventDefault();
+            ev.stopPropagation();
+            window.open(url.href, "_blank", "noopener,noreferrer");
+          }
+        } catch (_) {}
+      }
+      return;
+    }
 
     const target = resolveTargetElement(ev.target);
     if (!target) return;
@@ -438,6 +482,10 @@
     if (!anchorEl) return;
 
     const rect = range.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) {
+      floatBtn.style.display = "none";
+      return;
+    }
     floatBtn.style.display = "block";
     floatBtn.style.left = Math.max(8, Math.min(window.innerWidth - 110, rect.right - 30)) + "px";
     floatBtn.style.top = Math.max(8, rect.top > 34 ? rect.top - 32 : rect.bottom + 6) + "px";
@@ -481,11 +529,10 @@
       return;
     }
     const origin = (ev.composedPath && ev.composedPath()[0]) || ev.target;
-    const tag = origin && origin.tagName;
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (origin && origin.isContentEditable)) {
+    if (isTextEditable(origin)) {
       return;
     }
-    if ((ev.key === "i" || ev.key === "I") && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+    if ((ev.code === "KeyI" || ev.key === "i" || ev.key === "I") && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
       ev.preventDefault();
       pickerEnabled = !pickerEnabled;
       if (!pickerEnabled) hideHover();
@@ -507,14 +554,38 @@
     }
   });
 
+  function isTextEditable(el) {
+    if (!el) return false;
+    if (el.isContentEditable) return true;
+    const tag = el.tagName;
+    if (tag === "TEXTAREA" || tag === "SELECT") return true;
+    if (tag === "INPUT") {
+      const inputType = (el.type || "text").toLowerCase();
+      return !["radio", "checkbox", "button", "submit", "reset", "range", "color"].includes(inputType);
+    }
+    return false;
+  }
+
   window.addEventListener("scroll", () => {
     schedulePinRender();
     const now = Date.now();
     if (now - lastScrollSent >= 150) {
       lastScrollSent = now;
+      if (scrollFlushTimer) {
+        clearTimeout(scrollFlushTimer);
+        scrollFlushTimer = null;
+      }
       postToShell({ type: "spotter:scroll", y: window.scrollY });
+    } else if (!scrollFlushTimer) {
+      scrollFlushTimer = setTimeout(() => {
+        scrollFlushTimer = null;
+        lastScrollSent = Date.now();
+        postToShell({ type: "spotter:scroll", y: window.scrollY });
+      }, 150);
     }
   }, { passive: true });
+
+  document.addEventListener("scroll", schedulePinRender, { capture: true, passive: true });
 
   window.addEventListener("resize", schedulePinRender, { passive: true });
 
@@ -522,6 +593,7 @@
     if (event.source !== window.parent) return;
     const msg = event.data;
     if (!msg || typeof msg !== "object") return;
+    if (msg._spotterChannel !== _channelToken) return;
 
     if (msg.type === "spotter:set_lang" && msg.lang) {
       lang = msg.lang === "ru" ? "ru" : "en";

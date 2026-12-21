@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class OpenSessionRequest(BaseModel):
@@ -27,6 +27,14 @@ class AnnotationItem(BaseModel):
     selector: str = ""
     html_snippet: str = ""
     comment: str
+
+    @field_validator("comment")
+    @classmethod
+    def _comment_must_not_be_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Annotation comment cannot be empty")
+        return cleaned
 
 
 class ChoiceItem(BaseModel):
@@ -115,6 +123,7 @@ class SessionState:
     last_feedback_delivered_at: float | None = None
     last_broadcast_status: str | None = None
     raw_secret: str = ""
+    channel_token: str = ""
     agent_messages: deque[AgentMessage] = field(default_factory=lambda: deque(maxlen=50))
     sent_history: deque[SentBatch] = field(default_factory=lambda: deque(maxlen=50))
 

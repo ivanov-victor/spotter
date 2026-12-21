@@ -8,6 +8,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import shlex
 import signal
@@ -91,6 +92,29 @@ def _is_daemon_healthy(info: dict[str, Any], timeout: float = 0.5) -> bool:
     return status == 200 and data.get("ok") is True and data.get("pid") == info.get("pid")
 
 
+_DAEMON_LOG_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _rotate_log_if_needed(log_path: Path, max_bytes: int = _DAEMON_LOG_MAX_BYTES) -> None:
+    with contextlib.suppress(OSError):
+        if log_path.exists() and log_path.stat().st_size > max_bytes:
+            os.replace(log_path, log_path.with_name(f"{log_path.name}.1"))
+
+
+def _unlink_daemon_json_locked(home: Path) -> None:
+    lock_path = home / "daemon_json.lock"
+    with (
+        contextlib.suppress(OSError),
+        open(lock_path, "a+", encoding="utf-8") as lock_file,
+    ):
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            with contextlib.suppress(OSError):
+                _daemon_json_path().unlink()
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def _ensure_daemon() -> dict[str, Any]:
     existing = _read_daemon_info()
     if existing is not None and _is_daemon_healthy(existing, timeout=0.5):
@@ -101,7 +125,7 @@ def _ensure_daemon() -> dict[str, Any]:
     with contextlib.suppress(OSError):
         os.chmod(home, 0o700)
 
-    lock_path = home / "daemon.lock"
+    lock_path = home / "lifecycle.lock"
     log_path = home / "daemon.log"
 
     with open(lock_path, "a+", encoding="utf-8") as lock_file:
@@ -111,6 +135,7 @@ def _ensure_daemon() -> dict[str, Any]:
             if existing is not None and _is_daemon_healthy(existing, timeout=0.5):
                 return existing
 
+            _rotate_log_if_needed(log_path)
             with open(log_path, "ab") as log_handle:
                 proc = subprocess.Popen(
                     [sys.executable, "-m", "spotter.daemon"],
@@ -224,7 +249,7 @@ def _format_poll_output(data: dict[str, Any], file_path: Path) -> str:
     if status == "waiting":
         return (
             "status: waiting\n"
-            f"message: No user feedback submitted yet. Call `spotter poll {abs_file}` again to keep waiting."
+            f"message: No user feedback submitted yet. Call `spotter poll {shlex.quote(str(abs_file))}` again to keep waiting."
         )
 
     if status == "closed":
@@ -276,7 +301,7 @@ def _cmd_open(args: argparse.Namespace) -> int:
                 "status: opened",
                 f"file: {file_path}",
                 f"url: {url}",
-                f"next: Run `spotter poll {file_path}` to wait for user feedback.",
+                f"next: Run `spotter poll {shlex.quote(str(file_path))}` to wait for user feedback.",
             ]
         )
     )
@@ -285,9 +310,12 @@ def _cmd_open(args: argparse.Namespace) -> int:
 
 def _cmd_poll(args: argparse.Namespace) -> int:
     file_path = _resolve_existing_file(args.file)
+    timeout_val = float(args.timeout)
+    if not math.isfinite(timeout_val) or timeout_val < 0:
+        print(f"error: invalid timeout: {args.timeout}", file=sys.stderr)
+        return 1
     info = _ensure_daemon()
     sid = _compute_session_id(file_path)
-    timeout_val = float(args.timeout)
     query = urllib.parse.urlencode({"timeout": str(timeout_val)})
     poll_url = f"{_base_url(info)}/api/sessions/{sid}/poll?{query}"
     http_timeout = None if timeout_val <= 0 else timeout_val + 15.0
@@ -385,7 +413,7 @@ def _cmd_stop(_args: argparse.Namespace) -> int:
     with contextlib.suppress(OSError):
         os.chmod(home, 0o700)
 
-    lock_path = home / "daemon.lock"
+    lock_path = home / "lifecycle.lock"
     with open(lock_path, "a+", encoding="utf-8") as lock_file:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
@@ -399,8 +427,7 @@ def _cmd_stop(_args: argparse.Namespace) -> int:
             except (TypeError, ValueError):
                 pid = -1
             if pid <= 0:
-                with contextlib.suppress(OSError):
-                    _daemon_json_path().unlink()
+                _unlink_daemon_json_locked(home)
                 print("status: stopped")
                 return 0
             verified_daemon = _is_daemon_healthy(info, timeout=0.5)
@@ -430,8 +457,7 @@ def _cmd_stop(_args: argparse.Namespace) -> int:
                 print(f"error: failed to stop Spotter daemon (pid {pid})", file=sys.stderr)
                 return 1
 
-            with contextlib.suppress(OSError):
-                _daemon_json_path().unlink()
+            _unlink_daemon_json_locked(home)
 
             print("status: stopped")
             return 0

@@ -8,7 +8,9 @@ import fcntl
 import hashlib
 import hmac
 import json
+import math
 import os
+import re
 import secrets
 import socket
 import time
@@ -49,12 +51,154 @@ ALLOWED_HTML_EXTENSIONS: frozenset[str] = frozenset({".html", ".htm", ".xhtml"})
 _VIEW_COOKIE_PREFIX = "spotter_session_"
 _LAUNCH_KEY_TTL = 120.0
 _MAX_BROWSER_SESSIONS = 64
-_NON_EXECUTABLE_SCRIPT_TYPES: frozenset[str] = frozenset(
+_EXECUTABLE_SCRIPT_TYPES: frozenset[str] = frozenset(
     {
-        "application/json",
-        "application/ld+json",
-        "importmap",
-        "speculationrules",
+        "",
+        "module",
+        "application/ecmascript",
+        "application/javascript",
+        "application/x-ecmascript",
+        "application/x-javascript",
+        "text/ecmascript",
+        "text/javascript",
+        "text/javascript1.0",
+        "text/javascript1.1",
+        "text/javascript1.2",
+        "text/javascript1.3",
+        "text/javascript1.4",
+        "text/javascript1.5",
+        "text/jscript",
+        "text/livescript",
+        "text/x-ecmascript",
+        "text/x-javascript",
+    }
+)
+_URL_C0_AND_SPACE = "".join(chr(c) for c in range(0x21))
+_URL_STRIP_RE = re.compile(r"[\t\r\n]+")
+_EVENT_HANDLER_ATTRS: frozenset[str] = frozenset(
+    {
+        "onabort",
+        "onafterprint",
+        "onanimationcancel",
+        "onanimationend",
+        "onanimationiteration",
+        "onanimationstart",
+        "onauxclick",
+        "onbeforeinput",
+        "onbeforematch",
+        "onbeforeprint",
+        "onbeforetoggle",
+        "onbeforeunload",
+        "onbegin",
+        "onblur",
+        "oncancel",
+        "oncanplay",
+        "oncanplaythrough",
+        "onchange",
+        "onclick",
+        "onclose",
+        "oncontentvisibilityautostatechange",
+        "oncontextlost",
+        "oncontextmenu",
+        "oncontextrestored",
+        "oncopy",
+        "oncuechange",
+        "oncut",
+        "ondblclick",
+        "ondrag",
+        "ondragend",
+        "ondragenter",
+        "ondragleave",
+        "ondragover",
+        "ondragstart",
+        "ondrop",
+        "ondurationchange",
+        "onemptied",
+        "onend",
+        "onended",
+        "onerror",
+        "onfocus",
+        "onfocusin",
+        "onfocusout",
+        "onformdata",
+        "ongotpointercapture",
+        "onhashchange",
+        "oninput",
+        "oninvalid",
+        "onkeydown",
+        "onkeypress",
+        "onkeyup",
+        "onlanguagechange",
+        "onload",
+        "onloadeddata",
+        "onloadedmetadata",
+        "onloadstart",
+        "onlostpointercapture",
+        "onmessage",
+        "onmessageerror",
+        "onmousedown",
+        "onmouseenter",
+        "onmouseleave",
+        "onmousemove",
+        "onmouseout",
+        "onmouseover",
+        "onmouseup",
+        "onoffline",
+        "ononline",
+        "onpagehide",
+        "onpagereveal",
+        "onpageshow",
+        "onpageswap",
+        "onpaste",
+        "onpause",
+        "onplay",
+        "onplaying",
+        "onpointercancel",
+        "onpointerdown",
+        "onpointerenter",
+        "onpointerleave",
+        "onpointermove",
+        "onpointerout",
+        "onpointerover",
+        "onpointerrawupdate",
+        "onpointerup",
+        "onpopstate",
+        "onprogress",
+        "onratechange",
+        "onrejectionhandled",
+        "onrepeat",
+        "onreset",
+        "onresize",
+        "onscroll",
+        "onscrollend",
+        "onsecuritypolicyviolation",
+        "onseeked",
+        "onseeking",
+        "onselect",
+        "onslotchange",
+        "onstalled",
+        "onstorage",
+        "onsubmit",
+        "onsuspend",
+        "ontimeupdate",
+        "ontoggle",
+        "ontouchcancel",
+        "ontouchend",
+        "ontouchmove",
+        "ontouchstart",
+        "ontransitioncancel",
+        "ontransitionend",
+        "ontransitionrun",
+        "ontransitionstart",
+        "onunhandledrejection",
+        "onunload",
+        "onvolumechange",
+        "onwaiting",
+        "onwebkitanimationend",
+        "onwebkitanimationiteration",
+        "onwebkitanimationstart",
+        "onwebkittransitionend",
+        "onwheel",
     }
 )
 
@@ -85,6 +229,7 @@ _SAFE_CDATA_ELEMENTS = (
     "iframe",
     "noembed",
     "noframes",
+    "noscript",
 )
 
 
@@ -113,6 +258,11 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def _is_javascript_url(value: str) -> bool:
+    normalized = _URL_STRIP_RE.sub("", value).lstrip(_URL_C0_AND_SPACE)
+    return normalized.lower().startswith("javascript:")
+
+
 class _ArtifactScriptCounter(HTMLParser):
     """Count executable script tags, inline event handlers, and javascript: URLs."""
 
@@ -121,31 +271,43 @@ class _ArtifactScriptCounter(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.count = 0
+        self._inert_depth = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        self._inspect(tag, attrs)
+        lower_tag = tag.lower()
+        if lower_tag in ("template", "noscript"):
+            self._inert_depth += 1
+            return
+        if self._inert_depth > 0:
+            return
+        self._inspect(lower_tag, attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in ("template", "noscript") and self._inert_depth > 0:
+            self._inert_depth -= 1
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        self._inspect(tag, attrs)
+        if self._inert_depth > 0:
+            return
+        self._inspect(tag.lower(), attrs)
 
-    def _inspect(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        lower_tag = tag.lower()
+    def _inspect(self, lower_tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if lower_tag == "script":
             script_type = ""
             for name, value in attrs:
                 if name.lower() == "type" and value:
                     script_type = value.split(";", 1)[0].strip().lower()
                     break
-            if script_type not in _NON_EXECUTABLE_SCRIPT_TYPES:
+            if script_type in _EXECUTABLE_SCRIPT_TYPES:
                 self.count += 1
         elif lower_tag == "iframe" and any(name.lower() == "srcdoc" for name, _value in attrs):
             self.count += 1
         for name, value in attrs:
             lower_name = name.lower()
-            if lower_name.startswith("on") or (
+            if lower_name in _EVENT_HANDLER_ATTRS or (
                 lower_name in ("href", "xlink:href", "src", "action", "formaction")
                 and value
-                and value.strip().lower().startswith("javascript:")
+                and _is_javascript_url(value)
             ):
                 self.count += 1
 
@@ -222,7 +384,7 @@ def _neutralize_meta_refresh(html_text: str) -> str:
 
 
 class _BodyCloseLocator(HTMLParser):
-    """Find the last real </body> closing tag outside comments and CDATA elements."""
+    """Find the last real </body> closing tag outside comments, CDATA, and inert/foreign elements."""
 
     CDATA_CONTENT_ELEMENTS = _SAFE_CDATA_ELEMENTS
 
@@ -230,10 +392,22 @@ class _BodyCloseLocator(HTMLParser):
         super().__init__(convert_charrefs=True)
         self._html_text = html_text
         self._line_starts = _compute_line_starts(html_text)
+        self._inert_depth = 0
         self.last_body_close: int | None = None
 
+    def handle_starttag(self, tag: str, _attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in ("template", "noscript", "svg", "math"):
+            self._inert_depth += 1
+
+    def handle_startendtag(self, _tag: str, _attrs: list[tuple[str, str | None]]) -> None:
+        return
+
     def handle_endtag(self, tag: str) -> None:
-        if tag.lower() != "body":
+        lower = tag.lower()
+        if lower in ("template", "noscript", "svg", "math") and self._inert_depth > 0:
+            self._inert_depth -= 1
+            return
+        if self._inert_depth > 0 or lower != "body":
             return
         lineno, col = self.getpos()
         if lineno < 1 or lineno > len(self._line_starts):
@@ -261,7 +435,7 @@ class _HeadOpenLocator(HTMLParser):
 
     def handle_starttag(self, tag: str, _attrs: list[tuple[str, str | None]]) -> None:
         lower = tag.lower()
-        if lower in ("template", "noscript"):
+        if lower in ("template", "noscript", "svg", "math"):
             self._inert_depth += 1
             return
         if self._inert_depth > 0:
@@ -287,8 +461,11 @@ class _HeadOpenLocator(HTMLParser):
                 if self._html_text[start:end] == raw_tag:
                     self.first_script_pos = start
 
+    def handle_startendtag(self, _tag: str, _attrs: list[tuple[str, str | None]]) -> None:
+        return
+
     def handle_endtag(self, tag: str) -> None:
-        if tag.lower() in ("template", "noscript") and self._inert_depth > 0:
+        if tag.lower() in ("template", "noscript", "svg", "math") and self._inert_depth > 0:
             self._inert_depth -= 1
 
 
@@ -393,12 +570,15 @@ def _inject_script_into_html(
         with contextlib.suppress(Exception):
             head_locator.feed(html_text)
             head_locator.close()
+        if head_locator.first_script_pos is not None and (
+            head_locator.head_insert_pos is None
+            or head_locator.first_script_pos < head_locator.head_insert_pos
+        ):
+            idx = head_locator.first_script_pos
+            return f"{html_text[:idx]}{tag}\n{html_text[idx:]}"
         if head_locator.head_insert_pos is not None:
             idx = head_locator.head_insert_pos
             return f"{html_text[:idx]}\n{tag}\n{html_text[idx:]}"
-        if head_locator.first_script_pos is not None:
-            idx = head_locator.first_script_pos
-            return f"{html_text[:idx]}{tag}\n{html_text[idx:]}"
     locator = _BodyCloseLocator(html_text)
     with contextlib.suppress(Exception):
         locator.feed(html_text)
@@ -643,11 +823,10 @@ def create_app(
                 continue
             has_viewers = any(len(s.sse_queues) > 0 for s in sessions.values())
             has_pollers = any(s.active_poll_id is not None for s in sessions.values())
-            if (
-                not has_viewers
-                and not has_pollers
-                and (time.monotonic() - last_activity["ts"]) > resolved_idle_timeout
-            ):
+            if has_viewers or has_pollers:
+                touch_activity()
+                continue
+            if (time.monotonic() - last_activity["ts"]) > resolved_idle_timeout:
                 if shutdown_callback is not None:
                     shutdown_callback()
                 return
@@ -701,6 +880,7 @@ def create_app(
                 last_mtime_ns=stat_result.st_mtime_ns,
                 last_size=stat_result.st_size,
                 raw_secret=secrets.token_urlsafe(24),
+                channel_token=secrets.token_urlsafe(24),
             )
             sessions[sid] = session
         else:
@@ -717,6 +897,8 @@ def create_app(
             session.last_size = stat_result.st_size
             if not session.raw_secret:
                 session.raw_secret = secrets.token_urlsafe(24)
+            if not session.channel_token:
+                session.channel_token = secrets.token_urlsafe(24)
             if session.close_timer is not None and not session.close_timer.done():
                 session.close_timer.cancel()
                 session.close_timer = None
@@ -758,23 +940,29 @@ def create_app(
         session = get_session_or_404(session_id)
         if k is not None:
             _prune_launch_keys()
-            entry = launch_keys.pop(k, None)
+            entry = launch_keys.get(k)
             if entry is None or entry[0] != session_id or entry[1] < time.monotonic():
                 if _has_valid_viewer_auth(request):
                     touch_activity()
                     return RedirectResponse(url=f"/view/{session_id}", status_code=303)
                 raise HTTPException(status_code=403, detail="Invalid or expired launch key")
-            browser_token = secrets.token_urlsafe(32)
-            browser_sessions.append(browser_token)
+            launch_keys.pop(k, None)
             touch_activity()
-            resp = RedirectResponse(url=f"/view/{session_id}", status_code=303)
-            resp.set_cookie(
-                key=view_cookie_name,
-                value=browser_token,
-                httponly=True,
-                samesite="strict",
-                path="/",
+            cookie_val = request.cookies.get(view_cookie_name, "")
+            has_valid_cookie = bool(cookie_val) and any(
+                hmac.compare_digest(cookie_val, existing) for existing in browser_sessions
             )
+            resp = RedirectResponse(url=f"/view/{session_id}", status_code=303)
+            if not has_valid_cookie:
+                browser_token = secrets.token_urlsafe(32)
+                browser_sessions.append(browser_token)
+                resp.set_cookie(
+                    key=view_cookie_name,
+                    value=browser_token,
+                    httponly=True,
+                    samesite="strict",
+                    path="/",
+                )
             return resp
 
         require_viewer_auth(request)
@@ -788,6 +976,7 @@ def create_app(
             "fileName": session.file_path.name,
             "filePath": str(session.file_path),
             "token": viewer_token,
+            "channelToken": session.channel_token,
             "initialStatus": initial_status,
             "allowLocalJs": session.allow_local_js,
             "scriptCount": _read_script_count(session),
@@ -811,9 +1000,15 @@ def create_app(
         if not session.file_path.is_file():
             raise HTTPException(status_code=404, detail="Artifact file not found on disk")
 
+        touch_activity()
         html_text = session.file_path.read_text(encoding="utf-8", errors="replace")
         html_text = _neutralize_meta_refresh(html_text)
         inject_js = (ASSETS_DIR / "inject.js").read_text(encoding="utf-8")
+        inject_js = inject_js.replace(
+            '"__SPOTTER_CHANNEL_TOKEN__"',
+            json.dumps(session.channel_token),
+            1,
+        )
         nonce = None if session.allow_local_js else secrets.token_urlsafe(16)
         rendered = _inject_script_into_html(
             html_text,
@@ -834,15 +1029,18 @@ def create_app(
         )
 
     def _serve_raw_asset(session: SessionState, asset_path: str) -> FileResponse:
-        if not asset_path or asset_path.startswith("/") or "\\" in asset_path:
+        if not asset_path or "\x00" in asset_path or asset_path.startswith("/") or "\\" in asset_path:
             raise HTTPException(status_code=403, detail="Invalid asset path")
 
         parts = Path(asset_path).parts
         if not parts or any(part in ("", ".", "..") or part.startswith(".") for part in parts):
             raise HTTPException(status_code=403, detail="Forbidden asset path")
 
-        base_dir = session.file_path.parent.resolve()
-        candidate = (base_dir / asset_path).resolve()
+        try:
+            base_dir = session.file_path.parent.resolve()
+            candidate = (base_dir / asset_path).resolve()
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=403, detail="Invalid asset path") from exc
         if not candidate.is_relative_to(base_dir):
             raise HTTPException(status_code=403, detail="Path escapes artifact directory")
 
@@ -853,7 +1051,11 @@ def create_app(
         if candidate.suffix.lower() not in ALLOWED_ASSET_EXTENSIONS:
             raise HTTPException(status_code=403, detail="Disallowed asset file type")
 
-        if not candidate.is_file():
+        try:
+            is_regular = candidate.is_file()
+        except OSError as exc:
+            raise HTTPException(status_code=403, detail="Invalid asset path") from exc
+        if not is_regular:
             raise HTTPException(status_code=404, detail="Asset not found")
 
         return FileResponse(
@@ -964,6 +1166,7 @@ def create_app(
                         yield ": ping\n\n"
             finally:
                 session.sse_queues.discard(queue)
+                touch_activity()
                 if (
                     not local_shutdown_event.is_set()
                     and len(session.sse_queues) == 0
@@ -1050,6 +1253,8 @@ def create_app(
         request: Request,
         timeout: float = 75.0,
     ) -> dict[str, Any]:
+        if not math.isfinite(timeout) or timeout < 0:
+            raise HTTPException(status_code=400, detail="Invalid timeout")
         session = get_session_or_404(session_id)
 
         if session.active_poll_id is not None:
@@ -1160,19 +1365,29 @@ def create_app(
     return app
 
 
+def _daemon_json_lock_path(spotter_home: Path) -> Path:
+    return spotter_home / "daemon_json.lock"
+
+
 def _write_daemon_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, indent=2)
-            handle.write("\n")
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            tmp_path.unlink()
-        raise
+    lock_path = _daemon_json_lock_path(path.parent)
+    with open(lock_path, "a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle, indent=2)
+                    handle.write("\n")
+                os.chmod(tmp_path, 0o600)
+                os.replace(tmp_path, path)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink()
+                raise
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def run_daemon() -> None:
@@ -1241,19 +1456,19 @@ def run_daemon() -> None:
     try:
         asyncio.run(_serve())
     finally:
-        lock_path = spotter_home / "daemon.lock"
+        lock_path = _daemon_json_lock_path(spotter_home)
         with (
             contextlib.suppress(OSError, ValueError, AttributeError),
             open(lock_path, "a+", encoding="utf-8") as lock_file,
         ):
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-                try:
-                    if info_path.exists():
-                        existing = json.loads(info_path.read_text(encoding="utf-8"))
-                        if existing.get("pid") == os.getpid():
-                            info_path.unlink()
-                finally:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                if info_path.exists():
+                    existing = json.loads(info_path.read_text(encoding="utf-8"))
+                    if existing.get("pid") == os.getpid():
+                        info_path.unlink()
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
         with contextlib.suppress(OSError):
             sock.close()
 

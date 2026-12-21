@@ -866,6 +866,17 @@ def test_frontend_assets_contain_choice_and_selector_fixes() -> None:
     assert "awaitingChoicesRestore" in shell_html
     assert "kind: kind || \"\"" in shell_html
     assert "changedInput.type === \"radio\" && changedInput.name" in inject_js
+    assert "_spotterChannel" in inject_js
+    assert "_spotterChannel" in shell_html
+    assert "window.open(url.href, \"_blank\", \"noopener,noreferrer\")" in inject_js
+    assert 'el.querySelector("h1, h2, h3")' in inject_js
+    assert "capture: true" in inject_js
+    assert "scrollFlushTimer" in inject_js
+    assert 'ev.code === "KeyI"' in inject_js
+    assert 'ev.code === "KeyI"' in shell_html
+    assert "safeStorageGet" in shell_html
+    assert "CSS.escape(cur.tagName.toLowerCase())" in inject_js
+    assert "rect.width === 0 && rect.height === 0" in inject_js
 
 
 def test_stop_with_active_sse_and_poll_actually_exits(isolated_env) -> None:
@@ -1207,3 +1218,168 @@ def test_iteration5_counter_template_radio_key_and_empty_watch() -> None:
     )
     assert len(merged) == 1
     assert merged[0]["label"] == "Opt B"
+
+
+def test_audit_fixes_stop_fast_channel_token_and_parser_guards(isolated_env) -> None:
+    from spotter.cli import _rotate_log_if_needed
+    from spotter.daemon import _inject_script_into_html, count_artifact_scripts
+
+    tmp_path, spotter_home, env = isolated_env
+    artifact_dir = tmp_path / "audit"
+    artifact_dir.mkdir()
+    html = artifact_dir / "page.html"
+    html.write_text("<html><head></head><body><h1>Hi</h1></body></html>", encoding="utf-8")
+    # Cyclic symlink next to artifact for ELOOP test (BUG-06).
+    sym_a = artifact_dir / "loop_a.css"
+    sym_b = artifact_dir / "loop_b.css"
+    sym_a.symlink_to(sym_b)
+    sym_b.symlink_to(sym_a)
+
+    # Second HTML file for wrong-session launch-key test (BUG-11).
+    other = artifact_dir / "other.html"
+    other.write_text("<html><body><h1>Other</h1></body></html>", encoding="utf-8")
+
+    open_res = _run_cli(["open", str(html), "--no-browser"], env)
+    assert open_res.returncode == 0
+    info = _read_daemon_info(spotter_home)
+    sid = _session_id(html)
+    base = f"http://127.0.0.1:{info['port']}"
+    headers = {"X-Spotter-Token": info["token"]}
+
+    assert _run_cli(["open", str(other), "--no-browser"], env).returncode == 0
+    other_sid = _session_id(other)
+
+    # BUG-02: channelToken in /view/{sid} matches injected token in /raw/{sid}/ and differs from master token.
+    view_resp = httpx.get(f"{base}/view/{sid}", headers=headers, timeout=5.0)
+    assert view_resp.status_code == 200
+    cm = re.search(r'"channelToken": "([^"]+)"', view_resp.text)
+    assert cm is not None
+    channel_token = cm.group(1)
+    assert channel_token and channel_token != info["token"]
+
+    raw_resp = httpx.get(f"{base}/raw/{sid}/", headers=headers, timeout=5.0)
+    assert raw_resp.status_code == 200
+    assert f'const _channelToken = "{channel_token}";' in raw_resp.text
+
+    # BUG-06: NUL byte and cyclic symlink return 403 (never 500).
+    assert httpx.get(f"{base}/raw/{sid}/foo%00.css", headers=headers, timeout=5.0).status_code == 403
+    assert httpx.get(f"{base}/raw/{sid}/loop_a.css", headers=headers, timeout=5.0).status_code == 403
+
+    # BUG-11: whitespace-only annotation comment rejected (422).
+    ws_resp = httpx.post(
+        f"{base}/api/sessions/{sid}/feedback",
+        headers=headers,
+        json={"general_message": "", "annotations": [{"kind": "text", "comment": "   "}]},
+        timeout=5.0,
+    )
+    assert ws_resp.status_code == 422
+
+    # BUG-11: wrong-session ?k= does not burn valid launch key; valid cookie is reused without Set-Cookie.
+    km = re.search(r"url: (http://\S+\?k=(\S+))", open_res.stdout)
+    assert km is not None
+    launch_url, launch_key = km.group(1), km.group(2)
+    assert httpx.get(f"{base}/view/{other_sid}?k={launch_key}", follow_redirects=False, timeout=5.0).status_code == 403
+
+    with httpx.Client(follow_redirects=False, timeout=5.0) as client:
+        r_ok = client.get(launch_url)
+        assert r_ok.status_code == 303
+        assert "set-cookie" in r_ok.headers
+        open_again = _run_cli(["open", str(html), "--no-browser"], env)
+        km2 = re.search(r"url: (http://\S+)", open_again.stdout)
+        assert km2 is not None
+        r_reuse = client.get(km2.group(1))
+        assert r_reuse.status_code == 303
+        assert "set-cookie" not in r_reuse.headers
+
+    # BUG-13: invalid timeout rejected by API (400) and CLI (exit 1); paths with spaces quoted.
+    assert httpx.get(f"{base}/api/sessions/{sid}/poll?timeout=nan", headers=headers, timeout=5.0).status_code == 400
+    assert httpx.get(f"{base}/api/sessions/{sid}/poll?timeout=inf", headers=headers, timeout=5.0).status_code == 400
+    assert httpx.get(f"{base}/api/sessions/{sid}/poll?timeout=-1", headers=headers, timeout=5.0).status_code == 400
+    assert _run_cli(["poll", str(html), "--timeout", "nan"], env).returncode == 1
+    assert _run_cli(["poll", str(html), "--timeout", "inf"], env).returncode == 1
+
+    spaced = artifact_dir / "my report (v1).html"
+    spaced.write_text("<html><body><p>space</p></body></html>", encoding="utf-8")
+    spaced_open = _run_cli(["open", str(spaced), "--no-browser"], env)
+    assert spaced_open.returncode == 0
+    assert f"spotter poll '{spaced.resolve()}'" in spaced_open.stdout
+
+    # BUG-01: stop completes promptly without 1.5s daemon.lock deadlock.
+    stop_started = time.monotonic()
+    stop_res = _run_cli(["stop"], env, timeout=5.0)
+    stop_elapsed = time.monotonic() - stop_started
+    assert stop_res.returncode == 0
+    assert stop_elapsed < 1.2
+    assert not (spotter_home / "daemon.json").exists()
+
+    # BUG-03 & BUG-04: injection order and inert container handling.
+    s_before_head = "<script>evil()</script><head></head><body>hi</body>"
+    r1 = _inject_script_into_html(s_before_head, "/*INJECT*/", nonce="n1", prefer_head=True)
+    assert r1.index("/*INJECT*/") < r1.index("evil()")
+
+    head_in_svg = "<svg><head></head></svg><script>evil()</script>"
+    r2 = _inject_script_into_html(head_in_svg, "/*INJECT*/", nonce="n1", prefer_head=True)
+    assert r2.index("</svg>") < r2.index("/*INJECT*/") < r2.index("<script>evil()</script>")
+
+    for inert_tag in ("noscript", "template"):
+        frag = f"<{inert_tag}></body></{inert_tag}><p>ok</p>"
+        res_inert = _inject_script_into_html(frag, "/*INJECT*/", nonce="n1", prefer_head=True)
+        assert res_inert.index(f"</{inert_tag}>") < res_inert.index("/*INJECT*/")
+
+    # BUG-07: obfuscated javascript: URLs caught; non-JS script/attr/noscript ignored.
+    assert count_artifact_scripts('<a href="java&#x09;script:alert(1)">x</a>') == 1
+    assert count_artifact_scripts('<a href="java&#x0a;script:alert(1)">x</a>') == 1
+    assert count_artifact_scripts('<a href="\x01javascript:alert(1)">x</a>') == 1
+    assert count_artifact_scripts('<script type="text/plain">not js</script>') == 0
+    assert count_artifact_scripts('<div only="1">not handler</div>') == 0
+    assert count_artifact_scripts("<noscript><script>x()</script></noscript>") == 0
+
+    # BUG-14: log rotation helper rotates oversized daemon.log to daemon.log.1.
+    big_log = tmp_path / "daemon.log"
+    big_log.write_bytes(b"x" * 128)
+    _rotate_log_if_needed(big_log, max_bytes=64)
+    assert not big_log.exists()
+    assert (tmp_path / "daemon.log.1").stat().st_size == 128
+
+
+def test_idle_shutdown_respects_active_sse_viewer(tmp_path: Path) -> None:
+    spotter_home = tmp_path / "spotter_home"
+    env = _cli_env(spotter_home, SPOTTER_IDLE_TIMEOUT="0.8")
+    html = tmp_path / "idle.html"
+    html.write_text("<html><body><h1>Read</h1></body></html>", encoding="utf-8")
+
+    try:
+        assert _run_cli(["open", str(html), "--no-browser"], env).returncode == 0
+        info = _read_daemon_info(spotter_home)
+        sid = _session_id(html)
+        base = f"http://127.0.0.1:{info['port']}"
+
+        def _hold_viewer() -> None:
+            with httpx.stream(
+                "GET", f"{base}/events/{sid}?token={info['token']}", timeout=5.0
+            ) as stream:
+                lines = stream.iter_lines()
+                next(lines)
+                time.sleep(1.1)
+
+        t = threading.Thread(target=_hold_viewer, daemon=True)
+        t.start()
+        t.join(timeout=3.0)
+
+        # Immediately after disconnect (even though total uptime > idle timeout), daemon must stay alive.
+        time.sleep(0.25)
+        assert httpx.get(f"{base}/api/health", timeout=1.0).status_code == 200
+
+        # Once idle for longer than timeout with no viewers/pollers, daemon exits cleanly.
+        deadline = time.monotonic() + 2.5
+        exited = False
+        while time.monotonic() < deadline:
+            try:
+                httpx.get(f"{base}/api/health", timeout=0.3)
+            except httpx.HTTPError:
+                exited = True
+                break
+            time.sleep(0.15)
+        assert exited
+    finally:
+        _run_cli(["stop"], env, timeout=5.0)
