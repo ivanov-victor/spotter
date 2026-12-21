@@ -862,7 +862,7 @@ def test_frontend_assets_contain_choice_and_selector_fixes() -> None:
     assert "const nextAllow = Boolean(res.allow_local_js);" in shell_html
     assert "es.onerror = () =>" in shell_html
     assert 'return "radio:" + group;' in inject_js
-    assert 'document.documentElement.appendChild(host);\n    postToShell({ type: "spotter:ready" });' in inject_js
+    assert 'document.documentElement.appendChild(host);\n    postToShell({ type: "spotter:ready", revision:' in inject_js
     assert "Object.assign" not in shell_html.split('spotter:add_annotation', 1)[1][:350]
     assert 'new EventSource("/events/" + boot.sessionId)' in shell_html
     assert "awaitingChoicesRestore" in shell_html
@@ -1467,8 +1467,9 @@ def test_all_13_audit_fixes_inprocess(tmp_path: Path, monkeypatch: pytest.Monkey
     assert 'closest("fieldset")' in inject_js
     assert "excludeLabels: true" in inject_js
 
-    # BUG-07: commitActiveEdit called in handleSend and handleApprove.
-    assert shell_html.count("commitActiveEdit();") >= 2
+    # Both actions commit edits through the shared submission path.
+    assert 'commitActiveEdits();' in shell_html
+    assert 'submitReview(true)' in shell_html and 'submitReview(false)' in shell_html
 
     # BUG-09: _is_spotter_daemon_pid handles apostrophe paths.
     with monkeypatch.context() as mp:

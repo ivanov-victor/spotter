@@ -44,6 +44,7 @@ class ChoiceItem(BaseModel):
     label: str
     value: str = ""
     group: str = ""
+    form_id: str = ""
     kind: Literal["radio", "checkbox", ""] = ""
 
     @field_validator("label")
@@ -72,6 +73,7 @@ class ApproveRequest(BaseModel):
     """Explicit approval payload with optional final note or annotations."""
 
     message: str = ""
+    revision: str | None = None
     annotations: list[AnnotationItem] = Field(default_factory=list)
     choices: list[ChoiceItem] = Field(default_factory=list)
 
@@ -106,6 +108,7 @@ class PollEvent:
     """Queued event waiting to be delivered to `spotter poll`."""
 
     event_type: Literal["feedback", "approved", "closed"]
+    revision: str | None = None
     general_message: str = ""
     annotations: list[dict] = field(default_factory=list)
     choices: list[dict] = field(default_factory=list)

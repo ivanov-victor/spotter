@@ -585,6 +585,14 @@ def _build_shell_csp(port: int) -> str:
     )
 
 
+def _artifact_revision(path: Path) -> str | None:
+    try:
+        contents = path.read_bytes()
+    except OSError:
+        return None
+    return hashlib.sha256(contents).hexdigest() if contents else None
+
+
 def _merge_choices(events: list[PollEvent]) -> list[dict[str, Any]]:
     """Merge selected choices across events, keeping latest pick per radio group."""
     merged: list[dict[str, Any]] = []
@@ -592,6 +600,7 @@ def _merge_choices(events: list[PollEvent]) -> list[dict[str, Any]]:
     for ev in events:
         for choice in ev.choices:
             group = (choice.get("group") or "").strip()
+            form_id = choice.get("form_id") or ""
             question = (choice.get("question") or "").strip()
             label = (choice.get("label") or "").strip()
             value = (choice.get("value") or "").strip()
@@ -600,11 +609,11 @@ def _merge_choices(events: list[PollEvent]) -> list[dict[str, Any]]:
                 continue
             key: tuple[str, ...]
             if kind == "checkbox":
-                key = ("checkbox", group, question, label, value)
+                key = ("checkbox", form_id, group, question, label, value)
             elif group:
-                key = ("group", group)
+                key = ("group", form_id, group)
             else:
-                key = ("item", question, label, value)
+                key = ("item", form_id, question, label, value)
             if key in index_by_key:
                 merged[index_by_key[key]] = choice
             else:
@@ -797,38 +806,48 @@ def create_app(
         session.pending_events.clear()
         session.event_signal.clear()
 
-        approved_events = [ev for ev in events if ev.event_type == "approved"]
-        feedback_events = [ev for ev in events if ev.event_type == "feedback"]
         closed_events = [ev for ev in events if ev.event_type == "closed"]
-
-        if approved_events:
-            combined_events = [ev for ev in events if ev.event_type in ("feedback", "approved")]
-            messages = [ev.general_message.strip() for ev in combined_events if ev.general_message.strip()]
-            annotations = [ann for ev in combined_events for ann in ev.annotations]
-            choices = _merge_choices(approved_events)
-            session.last_feedback_delivered_at = time.time()
-            return {
-                "status": "approved",
+        actions = [ev for ev in events if ev.event_type != "closed"]
+        if actions:
+            last = actions[-1]
+            result: dict[str, Any] = {
+                "status": "feedback",
                 "file": str(session.file_path),
-                "general_message": "\n\n".join(messages),
-                "annotations": annotations,
-                "choices": choices,
+                "general_message": "\n\n".join(
+                    ev.general_message.strip()
+                    for ev in actions
+                    if ev.general_message.strip()
+                ),
+                "annotations": [ann for ev in actions for ann in ev.annotations],
             }
-
-        if feedback_events:
+            session.last_feedback_delivered_at = time.time()
+            if last.event_type == "approved":
+                revision = _artifact_revision(session.file_path)
+                if revision and last.revision == revision:
+                    # A correction or a version change starts a fresh set of decisions.
+                    approvals = []
+                    for ev in reversed(actions):
+                        if ev.event_type != "approved" or ev.revision != revision:
+                            break
+                        approvals.append(ev)
+                    result.update(
+                        status="approved",
+                        revision=revision,
+                        choices=_merge_choices(approvals[::-1]),
+                    )
+                    return result
+                result.update(
+                    approval_invalidated="artifact_changed",
+                    approved_revision=last.revision,
+                    revision=revision,
+                )
+            elif any(ev.event_type == "approved" for ev in actions):
+                result["approval_invalidated"] = "later_feedback"
             if closed_events:
                 # Preserve tab-close notification for the next poll cycle after feedback is handled.
                 session.pending_events.append(closed_events[-1])
                 session.event_signal.set()
-            messages = [ev.general_message.strip() for ev in feedback_events if ev.general_message.strip()]
-            annotations = [ann for ev in feedback_events for ann in ev.annotations]
-            session.last_feedback_delivered_at = time.time()
-            return {
-                "status": "feedback",
-                "file": str(session.file_path),
-                "general_message": "\n\n".join(messages),
-                "annotations": annotations,
-            }
+            return result
 
         if closed_events:
             return {
@@ -1090,7 +1109,8 @@ def create_app(
 
         touch_activity()
         try:
-            html_text = session.file_path.read_text(encoding="utf-8", errors="replace")
+            contents = session.file_path.read_bytes()
+            html_text = contents.decode("utf-8", errors="replace")
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail="Artifact file not found on disk") from exc
         except PermissionError as exc:
@@ -1102,7 +1122,7 @@ def create_app(
             '"__SPOTTER_CHANNEL_TOKEN__"',
             json.dumps(session.channel_token),
             1,
-        )
+        ).replace("__SPOTTER_REVISION__", hashlib.sha256(contents).hexdigest(), 1)
         nonce = None if session.allow_local_js else secrets.token_urlsafe(16)
         rendered = _inject_script_into_html(
             html_text,
@@ -1331,6 +1351,10 @@ def create_app(
     @app.post("/api/sessions/{session_id}/approve", dependencies=[Depends(verify_viewer_api_auth)])
     async def approve_session(session_id: str, req: ApproveRequest) -> dict[str, Any]:
         session = get_session_or_404(session_id)
+        revision = _artifact_revision(session.file_path)
+        # Older API clients omit revision. Bind those approvals at submission time.
+        if not revision or (req.revision is not None and req.revision != revision):
+            raise HTTPException(status_code=409, detail="Artifact changed. Review it again before approving.")
         message = req.message.strip()
         annotations = [item.model_dump() for item in req.annotations]
         choices = [item.model_dump() for item in req.choices]
@@ -1345,6 +1369,7 @@ def create_app(
         session.pending_events.append(
             PollEvent(
                 event_type="approved",
+                revision=revision,
                 general_message=message,
                 annotations=annotations,
                 choices=choices,

@@ -19,6 +19,7 @@ Use `spotter` when the user asks for a visual plan, architecture diagram, compar
    - **Antigravity:** run `spotter poll <path/to/file.html> --timeout 0` in the background (0 idle turns while the user reads).
    - **OpenAI Codex CLI (recommended — 0 idle turns):** run `spotter open <path/to/file.html>` and stop without polling; ask the user to reply in chat (e.g., "ready" / "done") after submitting feedback or approving in the browser, then run `spotter poll <path/to/file.html> --timeout 5` once to fetch the queued batch immediately. (Continuous polling in Codex can wake frequently because `exec_command` defaults to `yield_time_ms = 10000`, `features.code_mode.default_exec_yield_time_ms` defaults to `30000`, and `background_terminal_max_timeout` defaults to `300000` ms in `~/.codex/config.toml`.)
 4. Handle the `status` returned by `spotter poll`:
+   - If feedback reports a revoked approval or changed artifact, preserve the comments and request fresh approval. Use only choices from a valid `approved` result.
    - `status: waiting` — the user is still reading. Call `spotter poll <path/to/file.html>` again.
    - `status: feedback` — inspect the `General message` and every annotation (`Section`, `Quote`/`Text`, `Selector`, `HTML`, `Comment`), update the same `.html` file on disk (the browser reloads automatically while preserving scroll), optionally send a concise summary:
      ```bash

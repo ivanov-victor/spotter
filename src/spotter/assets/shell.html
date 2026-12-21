@@ -702,6 +702,7 @@
           sentFeedback: "Sent feedback",
           sentApproved: "Approved",
           sentToast: "Feedback sent to agent.",
+          staleApproval: "File changed. Review the updated page and approve again.",
           approvedToast: "Artifact approved. Review complete.",
           errorEmpty: "Add at least one annotation or general comment.",
           annotationsShort: "notes",
@@ -738,6 +739,7 @@
           sentFeedback: "Отправлено агенту",
           sentApproved: "Одобрено",
           sentToast: "Правки отправлены агенту.",
+          staleApproval: "Файл изменился. Проверьте обновлённую страницу и подтвердите ещё раз.",
           approvedToast: "Артефакт одобрен. Ревью завершено.",
           errorEmpty: "Добавьте хотя бы одну заметку или общий комментарий.",
           annotationsShort: "заметок",
@@ -789,7 +791,7 @@
       const rawBasePath = boot.rawBasePath || ("/raw/" + boot.sessionId + "/");
 
       function choicesMatch(a, b) {
-        if (!a || !b) return false;
+        if (!a || !b || a.formId !== b.formId) return false;
         if (a.inputId && b.inputId && a.inputId === b.inputId && (a.kind || "") === (b.kind || "")) {
           return true;
         }
@@ -815,6 +817,7 @@
         const copy = {
           kind: choice.kind || "",
           inputId: choice.inputId || "",
+          formId: choice.formId || "",
           group: choice.group || "",
           question: choice.question || "",
           label: choice.label || "",
@@ -828,7 +831,8 @@
       function removeMatchingFromList(list, choice) {
         if ((choice.kind || "") === "radio" && choice.group) {
           return list.filter(
-            (existing) => !((existing.kind || "") === "radio" && existing.group === choice.group)
+            (existing) => !((existing.kind || "") === "radio" && existing.group === choice.group &&
+              existing.formId === choice.formId)
           );
         }
         return list.filter((existing) => !choicesMatch(existing, choice));
@@ -840,7 +844,7 @@
         approvedUncheckedChoices = removeMatchingFromList(approvedUncheckedChoices, choice);
       }
       let drafts = [];
-      let editingId = null;
+      let displayedRevision = null;
       let agentStatus = boot.initialStatus || "offline";
       let agentMessages = Array.isArray(boot.agentMessages) ? boot.agentMessages.slice() : [];
       let sentHistory = Array.isArray(boot.sentHistory) ? boot.sentHistory.slice() : [];
@@ -878,6 +882,8 @@
       }
 
       function resetIframeChannel() {
+        displayedRevision = null;
+        approveBtn.disabled = true;
         if (iframePort) {
           try {
             iframePort.close();
@@ -977,7 +983,7 @@
         activityBody.scrollTop = activityBody.scrollHeight;
       }
 
-      function renderDrafts() {
+      function renderDrafts(focusId) {
         draftsTitle.textContent = t("drafts");
         draftsCount.textContent = String(drafts.length);
         draftsList.innerHTML = "";
@@ -1026,8 +1032,8 @@
           editBtn.className = "icon-btn";
           editBtn.textContent = t("edit");
           editBtn.addEventListener("click", () => {
-            editingId = draft.id;
-            renderDrafts();
+            draft.editText ??= draft.comment;
+            renderDrafts(draft.id);
           });
 
           const delBtn = document.createElement("button");
@@ -1036,7 +1042,6 @@
           delBtn.textContent = t("delete");
           delBtn.addEventListener("click", () => {
             drafts = drafts.filter((d) => d.id !== draft.id);
-            if (editingId === draft.id) editingId = null;
             postToIframe({ type: "spotter:highlight", selector: null, scrollIntoView: false });
             renderDrafts();
             syncPins();
@@ -1060,17 +1065,18 @@
             card.appendChild(q);
           }
 
-          if (editingId === draft.id) {
+          if (draft.editText !== undefined) {
             const ta = document.createElement("textarea");
             ta.className = "card-edit-area";
-            ta.value = draft.comment;
+            ta.value = draft.editText;
+            ta.addEventListener("input", () => { draft.editText = ta.value; });
 
             const saveEdit = () => {
               const val = ta.value.trim();
               if (val) {
                 draft.comment = val;
               }
-              editingId = null;
+              delete draft.editText;
               renderDrafts();
             };
 
@@ -1079,7 +1085,7 @@
                 ev.preventDefault();
                 saveEdit();
               } else if (ev.key === "Escape") {
-                editingId = null;
+                delete draft.editText;
                 renderDrafts();
               }
             });
@@ -1090,7 +1096,7 @@
             cancelBtn.type = "button";
             cancelBtn.textContent = t("cancel");
             cancelBtn.addEventListener("click", () => {
-              editingId = null;
+              delete draft.editText;
               renderDrafts();
             });
             const saveBtn = document.createElement("button");
@@ -1101,14 +1107,14 @@
 
             editActions.append(cancelBtn, saveBtn);
             card.append(ta, editActions);
-            setTimeout(() => ta.focus(), 0);
+            if (draft.id === focusId) setTimeout(() => ta.focus(), 0);
           } else {
             const comment = document.createElement("div");
             comment.className = "card-comment";
             comment.textContent = draft.comment;
             comment.addEventListener("dblclick", () => {
-              editingId = draft.id;
-              renderDrafts();
+              draft.editText ??= draft.comment;
+              renderDrafts(draft.id);
             });
             card.appendChild(comment);
           }
@@ -1227,6 +1233,10 @@
           },
           body: JSON.stringify(payload)
         });
+        if (resp.status === 409 && endpoint === "approve") {
+          reloadIframe();
+          throw new Error(t("staleApproval"));
+        }
         if (!resp.ok) {
           const text = await resp.text();
           throw new Error(text || ("HTTP " + resp.status));
@@ -1234,95 +1244,72 @@
         return resp.json();
       }
 
-      function commitActiveEdit() {
-        if (!editingId) return;
-        const ta = draftsList.querySelector(".card-edit-area");
-        const draft = drafts.find((d) => d.id === editingId);
-        if (ta && draft) {
-          const val = ta.value.trim();
-          if (val) {
-            draft.comment = val;
-          }
+      function commitActiveEdits() {
+        for (const draft of drafts) {
+          if (draft.editText === undefined) continue;
+          draft.comment = draft.editText.trim() || draft.comment;
+          delete draft.editText;
         }
-        editingId = null;
+        renderDrafts();
       }
 
-      async function handleSend() {
+      async function submitReview(approve) {
         if (sendBtn.disabled) return;
-        commitActiveEdit();
-        const general_message = generalInput.value.trim();
-        if (!general_message && drafts.length === 0) {
+        if (approve && (!displayedRevision || awaitingChoicesRestore)) return;
+        commitActiveEdits();
+        const text = generalInput.value;
+        if (!approve && !text.trim() && drafts.length === 0) {
           showToast(t("errorEmpty"), true);
           return;
         }
-        sendBtn.disabled = true;
-        approveBtn.disabled = true;
-        try {
-          const payload = {
-            general_message,
-            annotations: drafts.map(({ kind, quote, heading, selector, html_snippet, comment }) => ({
-              kind, quote, heading, selector, html_snippet, comment
-            }))
-          };
-          const res = await apiPost("feedback", payload);
-          drafts = [];
-          editingId = null;
-          generalInput.value = "";
-          if (res.batch) sentHistory.push(res.batch);
-          renderDrafts();
-          renderActivity();
-          postToIframe({ type: "spotter:highlight", selector: null, scrollIntoView: false });
-          syncPins();
-          showToast(t("sentToast"), false);
-        } catch (err) {
-          showToast(String(err), true);
-        } finally {
-          sendBtn.disabled = false;
-          approveBtn.disabled = false;
-        }
-      }
+        const sent = new Map(drafts.map((draft) => [draft.id, draft.comment]));
+        const annotations = drafts.map(({ kind, quote, heading, selector, html_snippet, comment }) => ({
+          kind, quote, heading, selector, html_snippet, comment
+        }));
+        const activeChoices = approve ? getActiveChoices() : [];
+        const payload = approve ? {
+          revision: displayedRevision,
+          message: text.trim(),
+          annotations,
+          choices: activeChoices.map(({ question, label, value, group, kind, formId }) => ({
+            question: question || "",
+            label,
+            value: value || "",
+            group: group || "",
+            form_id: formId || "",
+            kind: kind || ""
+          }))
+        } : { general_message: text.trim(), annotations };
 
-      async function handleApprove() {
-        commitActiveEdit();
-        const activeChoices = getActiveChoices();
         sendBtn.disabled = true;
         approveBtn.disabled = true;
         try {
-          const payload = {
-            message: generalInput.value.trim(),
-            annotations: drafts.map(({ kind, quote, heading, selector, html_snippet, comment }) => ({
-              kind, quote, heading, selector, html_snippet, comment
-            })),
-            choices: activeChoices.map(({ question, label, value, group, kind }) => ({
-              question: question || "",
-              label,
-              value: value || "",
-              group: group || "",
-              kind: kind || ""
-            }))
-          };
-          const res = await apiPost("approve", payload);
-          drafts = [];
-          editingId = null;
-          generalInput.value = "";
-          activeChoices.forEach((c) => {
-            approvedDismissedKeys.add(c.key);
-            addUncheckedChoice(c, approvedUncheckedChoices);
-            postToIframe({ type: "spotter:uncheck_choice", choice: Object.assign({}, c) });
-          });
-          approvedAwaitingReload = true;
+          const res = await apiPost(approve ? "approve" : "feedback", payload);
+          // The user may have added notes, reopened an editor or changed a selection in flight.
+          drafts = drafts.filter((d) => d.editText !== undefined || sent.get(d.id) !== d.comment);
+          if (generalInput.value === text) generalInput.value = "";
+          if (approve && displayedRevision === payload.revision) {
+            const current = getActiveChoices();
+            for (const c of activeChoices) {
+              if (!current.some((item) => item.key === c.key && choicesMatch(item, c))) continue;
+              approvedDismissedKeys.add(c.key);
+              addUncheckedChoice(c, approvedUncheckedChoices);
+              postToIframe({ type: "spotter:uncheck_choice", choice: Object.assign({}, c) });
+            }
+            approvedAwaitingReload = getActiveChoices().length === 0;
+            renderChoices();
+          }
           if (res.batch) sentHistory.push(res.batch);
-          renderChoices();
           renderDrafts();
           renderActivity();
           postToIframe({ type: "spotter:highlight", selector: null, scrollIntoView: false });
           syncPins();
-          showToast(t("approvedToast"), false);
+          showToast(t(approve ? "approvedToast" : "sentToast"), false);
         } catch (err) {
           showToast(String(err), true);
         } finally {
           sendBtn.disabled = false;
-          approveBtn.disabled = false;
+          approveBtn.disabled = !displayedRevision || awaitingChoicesRestore;
         }
       }
 
@@ -1362,14 +1349,14 @@
         activityCollapsed = !activityCollapsed;
         renderActivity();
       });
-      sendBtn.addEventListener("click", handleSend);
-      approveBtn.addEventListener("click", handleApprove);
+      sendBtn.addEventListener("click", () => submitReview(false));
+      approveBtn.addEventListener("click", () => submitReview(true));
 
       generalInput.addEventListener("keydown", (ev) => {
         if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
           ev.preventDefault();
           if (sendBtn.disabled) return;
-          handleSend();
+          submitReview(false);
         }
       });
 
@@ -1404,6 +1391,8 @@
         if (!msg || typeof msg !== "object") return;
 
         if (msg.type === "spotter:ready") {
+          displayedRevision = msg.revision;
+          approveBtn.disabled = sendBtn.disabled || !displayedRevision || awaitingChoicesRestore;
           postToIframe({ type: "spotter:set_lang", lang });
           postToIframe({ type: "spotter:set_picker", enabled: pickerEnabled });
           postToIframe({ type: "spotter:restore_scroll", y: savedScrollY });
@@ -1479,17 +1468,10 @@
             addUncheckedChoice(msg.uncheckedChoice);
           }
           rawChoices = msg.choices;
+          approveBtn.disabled = sendBtn.disabled || !displayedRevision || awaitingChoicesRestore;
           if (msg.changedKey && !msg.uncheckedChoice) {
             dismissedChoiceKeys.delete(msg.changedKey);
             approvedDismissedKeys.delete(msg.changedKey);
-          }
-          if (msg.changedGroup) {
-            for (const c of rawChoices) {
-              if (c && c.group === msg.changedGroup) {
-                dismissedChoiceKeys.delete(c.key);
-                approvedDismissedKeys.delete(c.key);
-              }
-            }
           }
           renderChoices();
           if (userChanged && !msg.uncheckedChoice) {

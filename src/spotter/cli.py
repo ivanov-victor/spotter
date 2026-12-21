@@ -292,6 +292,14 @@ def _format_poll_output(data: dict[str, Any], file_path: Path) -> str:
         )
 
     lines = [f"status: {status}", f"file: {abs_file}"]
+    if data.get("approval_invalidated") == "artifact_changed":
+        lines.append(
+            "message: Artifact changed since approval. Request approval of the current version."
+        )
+    elif data.get("approval_invalidated") == "later_feedback":
+        lines.append(
+            "message: Later feedback revoked approval. Request approval again."
+        )
     general_message = (data.get("general_message") or "").strip()
     choices = data.get("choices") or []
     annotations = data.get("annotations") or []
