@@ -1,0 +1,1578 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Spotter</title>
+  <style>
+    :root {
+      --bg: #0e1015;
+      --bg-elev: #151922;
+      --bg-card: #1b202b;
+      --bg-hover: #222836;
+      --border: #2a3142;
+      --text: #e6eaf2;
+      --text-muted: #8f9ab0;
+      --accent: #5b8cff;
+      --accent-hover: #4779f5;
+      --green: #22c55e;
+      --green-bg: rgba(34, 197, 94, 0.14);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.14);
+      --gray: #6b7280;
+      --gray-bg: rgba(107, 114, 128, 0.16);
+      --danger: #ef4444;
+      --radius: 8px;
+      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 13px;
+      line-height: 1.45;
+      overflow: hidden;
+    }
+
+    .app {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+
+    .topbar {
+      height: 46px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 14px;
+      background: var(--bg-elev);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .brand {
+      font-weight: 700;
+      font-size: 14px;
+      letter-spacing: 0.02em;
+      color: #fff;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .brand-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--accent);
+      display: inline-block;
+    }
+
+    .file-pill {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--text-muted);
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      padding: 3px 8px;
+      border-radius: 6px;
+      max-width: 420px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    button {
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text);
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+      cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    }
+
+    button:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: #3a445b;
+    }
+
+    button:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    button.active {
+      background: rgba(91, 140, 255, 0.2);
+      border-color: var(--accent);
+      color: #dbeafe;
+    }
+
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+      font-weight: 600;
+    }
+
+    button.primary:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+    }
+
+    button.approve {
+      background: rgba(34, 197, 94, 0.16);
+      border-color: rgba(34, 197, 94, 0.45);
+      color: #86efac;
+      font-weight: 600;
+    }
+
+    button.approve:hover:not(:disabled) {
+      background: rgba(34, 197, 94, 0.25);
+      border-color: var(--green);
+    }
+
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid transparent;
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+    }
+
+    .status-waiting {
+      color: #86efac;
+      background: var(--green-bg);
+      border-color: rgba(34, 197, 94, 0.35);
+    }
+
+    .status-waiting .status-dot {
+      background: var(--green);
+    }
+
+    .status-working {
+      color: #fcd34d;
+      background: var(--amber-bg);
+      border-color: rgba(245, 158, 11, 0.35);
+    }
+
+    .status-working .status-dot {
+      background: var(--amber);
+    }
+
+    .status-offline {
+      color: #cbd5e1;
+      background: var(--gray-bg);
+      border-color: rgba(107, 114, 128, 0.35);
+    }
+
+    .status-offline .status-dot {
+      background: var(--gray);
+    }
+
+    .workspace {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+    }
+
+    .preview-pane {
+      flex: 1;
+      min-width: 0;
+      background: #fff;
+      position: relative;
+    }
+
+    iframe#artifact {
+      width: 100%;
+      height: 100%;
+      border: none;
+      display: block;
+      background: #fff;
+    }
+
+    .sidebar {
+      width: 360px;
+      min-width: 320px;
+      max-width: 460px;
+      background: var(--bg-elev);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .panel-section {
+      border-bottom: 1px solid var(--border);
+    }
+
+    .activity-header {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 12px;
+      background: transparent;
+      border: none;
+      border-radius: 0;
+      color: var(--text-muted);
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .activity-header:hover {
+      background: var(--bg-card);
+    }
+
+    .count-pill {
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+    }
+
+    .activity-body {
+      max-height: 180px;
+      overflow-y: auto;
+      padding: 0 12px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .activity-body.collapsed {
+      display: none;
+    }
+
+    .feed-item {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 12px;
+    }
+
+    .feed-item.agent {
+      border-left: 3px solid var(--accent);
+    }
+
+    .feed-item.sent {
+      border-left: 3px solid var(--green);
+    }
+
+    .feed-meta {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-bottom: 2px;
+      display: flex;
+      justify-content: space-between;
+    }
+
+    .drafts-header {
+      padding: 10px 12px 6px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    .drafts-list {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 4px 12px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .empty-state {
+      border: 1px dashed var(--border);
+      border-radius: var(--radius);
+      padding: 16px 12px;
+      color: var(--text-muted);
+      text-align: center;
+      font-size: 12px;
+    }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 9px 10px;
+      cursor: pointer;
+      transition: border-color 0.12s ease, background 0.12s ease, box-shadow 0.15s ease;
+    }
+
+    .card:hover {
+      border-color: var(--accent);
+      background: var(--bg-hover);
+    }
+
+    .card.flash {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(91, 140, 255, 0.35);
+    }
+
+    .card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 5px;
+    }
+
+    .card-badges {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .pin-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 22px;
+      height: 18px;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: var(--accent);
+      color: #fff;
+      font-size: 11px;
+      font-weight: 700;
+    }
+
+    .kind-pill {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.07);
+      color: var(--text-muted);
+    }
+
+    .card-actions {
+      display: flex;
+      gap: 4px;
+    }
+
+    .icon-btn {
+      padding: 2px 6px;
+      font-size: 11px;
+      background: transparent;
+      border-color: transparent;
+      color: var(--text-muted);
+    }
+
+    .icon-btn:hover {
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.06);
+    }
+
+    .icon-btn.delete:hover {
+      color: #fca5a5;
+      background: rgba(239, 68, 68, 0.14);
+    }
+
+    .card-section {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-bottom: 3px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .card-quote {
+      font-size: 12px;
+      color: #cbd5e1;
+      background: rgba(0, 0, 0, 0.22);
+      border-left: 2px solid var(--border);
+      padding: 4px 7px;
+      border-radius: 4px;
+      margin-bottom: 6px;
+      word-break: break-word;
+    }
+
+    .card-comment {
+      font-size: 12.5px;
+      color: #fff;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .card-edit-area {
+      width: 100%;
+      min-height: 58px;
+      resize: vertical;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--accent);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-family: inherit;
+      font-size: 12px;
+      outline: none;
+    }
+
+    .card-edit-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 6px;
+      margin-top: 6px;
+    }
+
+    .composer {
+      border-top: 1px solid var(--border);
+      padding: 10px 12px 12px;
+      background: var(--bg-elev);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .composer textarea {
+      width: 100%;
+      min-height: 68px;
+      resize: vertical;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 9px;
+      font-family: inherit;
+      font-size: 12.5px;
+      outline: none;
+    }
+
+    .composer textarea:focus {
+      border-color: var(--accent);
+    }
+
+    .composer-buttons {
+      display: flex;
+      gap: 8px;
+    }
+
+    .composer-buttons .send-btn {
+      flex: 1;
+    }
+
+    .toast {
+      font-size: 11.5px;
+      color: #86efac;
+      min-height: 16px;
+    }
+
+    button.js-none {
+      color: var(--text-muted);
+      background: var(--bg-card);
+      border-color: var(--border);
+      opacity: 0.72;
+    }
+
+    button.js-blocked {
+      background: var(--amber-bg);
+      border-color: rgba(245, 158, 11, 0.55);
+      color: #fcd34d;
+      font-weight: 600;
+    }
+
+    button.js-blocked:hover:not(:disabled) {
+      background: rgba(245, 158, 11, 0.24);
+      border-color: var(--amber);
+    }
+
+    button.js-on {
+      background: var(--green-bg);
+      border-color: rgba(34, 197, 94, 0.55);
+      color: #86efac;
+      font-weight: 600;
+    }
+
+    button.js-on:hover:not(:disabled) {
+      background: rgba(34, 197, 94, 0.24);
+      border-color: var(--green);
+    }
+
+    .choices-section {
+      padding: 8px 12px 10px;
+      border-bottom: 1px solid var(--border);
+      display: none;
+    }
+
+    .choices-section.visible {
+      display: block;
+    }
+
+    .choices-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-bottom: 6px;
+    }
+
+    .choices-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      max-height: 140px;
+      overflow-y: auto;
+    }
+
+    .choice-chip {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+      background: rgba(91, 140, 255, 0.12);
+      border: 1px solid rgba(91, 140, 255, 0.4);
+      border-radius: 6px;
+      padding: 5px 7px;
+      font-size: 12px;
+    }
+
+    .choice-chip-text {
+      min-width: 0;
+      word-break: break-word;
+    }
+
+    .choice-chip-q {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      display: block;
+    }
+
+    .choice-chip-l {
+      color: #dbeafe;
+      font-weight: 600;
+    }
+
+    .choices-hint {
+      font-size: 11px;
+      color: #86efac;
+      margin-top: 6px;
+      opacity: 0.9;
+    }
+
+    @keyframes spotter-pulse-ring {
+      0% { box-shadow: inset 0 0 0 2px rgba(91, 140, 255, 0.9), 0 0 0 0 rgba(91, 140, 255, 0.45); background-color: rgba(91, 140, 255, 0.16); }
+      70% { box-shadow: inset 0 0 0 2px rgba(91, 140, 255, 0.55), 0 0 0 5px rgba(91, 140, 255, 0); background-color: rgba(91, 140, 255, 0.08); }
+      100% { box-shadow: none; }
+    }
+
+    .pulse-highlight {
+      animation: spotter-pulse-ring 1.35s ease-out;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand"><span class="brand-dot"></span>spotter</span>
+        <span id="fileName" class="file-pill"></span>
+      </div>
+      <div class="topbar-actions">
+        <button id="jsToggleBtn" type="button"></button>
+        <button id="inspectBtn" type="button"></button>
+        <button id="reloadBtn" type="button"></button>
+        <button id="langBtn" type="button"></button>
+        <span id="statusBadge" class="status-badge status-offline">
+          <span class="status-dot"></span>
+          <span id="statusLabel">Offline</span>
+        </span>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="preview-pane">
+        <iframe id="artifact" sandbox="allow-scripts allow-popups"></iframe>
+      </section>
+
+      <aside class="sidebar">
+        <div class="panel-section">
+          <button id="activityToggle" class="activity-header" type="button">
+            <span id="activityTitle"></span>
+            <span id="activityCount" class="count-pill">0</span>
+          </button>
+          <div id="activityBody" class="activity-body collapsed"></div>
+        </div>
+
+        <div id="choicesSection" class="choices-section">
+          <div class="choices-head">
+            <span id="choicesTitle"></span>
+            <span id="choicesCount" class="count-pill">0</span>
+          </div>
+          <div id="choicesList" class="choices-list"></div>
+          <div id="choicesHint" class="choices-hint"></div>
+        </div>
+
+        <div class="drafts-header">
+          <span id="draftsTitle"></span>
+          <span id="draftsCount" class="count-pill">0</span>
+        </div>
+
+        <div id="draftsList" class="drafts-list"></div>
+
+        <div class="composer">
+          <textarea id="generalInput"></textarea>
+          <div id="toast" class="toast"></div>
+          <div class="composer-buttons">
+            <button id="sendBtn" class="primary send-btn" type="button"></button>
+            <button id="approveBtn" class="approve" type="button"></button>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <script>
+    window.__SPOTTER_BOOTSTRAP__ = __SPOTTER_BOOTSTRAP_DATA__;
+  </script>
+  <script>
+    (function () {
+      const boot = window.__SPOTTER_BOOTSTRAP__;
+      const I18N = {
+        en: {
+          inspect: "Inspect [I]",
+          reload: "Reload",
+          waiting: "Waiting",
+          working: "Working",
+          offline: "Offline",
+          activity: "Activity",
+          drafts: "Annotations",
+          emptyDrafts: "Select text or toggle Inspect [I] (or Alt+Click) to annotate elements.",
+          generalPlaceholder: "General feedback for the agent (Cmd/Ctrl+Enter to send)...",
+          send: "Send to Agent",
+          approve: "Approve",
+          edit: "Edit",
+          delete: "Delete",
+          save: "Save",
+          cancel: "Cancel",
+          kindText: "text",
+          kindElement: "element",
+          agentSaid: "Agent",
+          sentFeedback: "Sent feedback",
+          sentApproved: "Approved",
+          sentToast: "Feedback sent to agent.",
+          staleApproval: "File changed. Review the updated page and approve again.",
+          approvedToast: "Artifact approved. Review complete.",
+          errorEmpty: "Add at least one annotation or general comment.",
+          annotationsShort: "notes",
+          choicesTitle: "Selected",
+          choicesHint: "Sent when you click Approve",
+          choicesShort: "choices",
+          jsNone: "JS: none",
+          jsNoneTip: "This HTML artifact contains no scripts.",
+          jsBlocked: "⚠ JS blocked ({n}) · Allow",
+          jsBlockedTip: "Artifact scripts are blocked by Strict CSP. Click to allow local JS (fetch/resources stay blocked; link navigation remains enabled).",
+          jsLocalOn: "JS: Local ON (no fetch)",
+          jsLocalOnTip: "Local artifact JS is enabled (fetch/XHR/external resources blocked; link navigation remains enabled). Click to return to Strict mode.",
+          choiceSelectedToast: "Option saved in Selected — it will be sent when you click Approve."
+        },
+        ru: {
+          inspect: "Инспектор [I]",
+          reload: "Обновить",
+          waiting: "Ждёт правок",
+          working: "В работе",
+          offline: "Офлайн",
+          activity: "История и ответы",
+          drafts: "Заметки",
+          emptyDrafts: "Выделите текст или включите Инспектор [I] (либо Alt+Click), чтобы добавить заметку.",
+          generalPlaceholder: "Общий комментарий агенту (Cmd/Ctrl+Enter — отправить)...",
+          send: "Отправить агенту",
+          approve: "Одобрить",
+          edit: "Изм.",
+          delete: "Удал.",
+          save: "Сохранить",
+          cancel: "Отмена",
+          kindText: "текст",
+          kindElement: "блок",
+          agentSaid: "Агент",
+          sentFeedback: "Отправлено агенту",
+          sentApproved: "Одобрено",
+          sentToast: "Правки отправлены агенту.",
+          staleApproval: "Файл изменился. Проверьте обновлённую страницу и подтвердите ещё раз.",
+          approvedToast: "Артефакт одобрен. Ревью завершено.",
+          errorEmpty: "Добавьте хотя бы одну заметку или общий комментарий.",
+          annotationsShort: "заметок",
+          choicesTitle: "Выбрано",
+          choicesHint: "Отправится по кнопке «Одобрить»",
+          choicesShort: "выборов",
+          jsNone: "JS: нет",
+          jsNoneTip: "В этом HTML-файле нет скриптов.",
+          jsBlocked: "⚠ JS блок ({n}) · Вкл",
+          jsBlockedTip: "Скрипты заблокированы Strict CSP. Нажмите, чтобы разрешить локальный JS (fetch и внешние ресурсы останутся закрытыми; переходы по ссылкам работают).",
+          jsLocalOn: "JS: локальный ВКЛ",
+          jsLocalOnTip: "Локальный JS включён (fetch/XHR/внешние ресурсы заблокированы; переходы по ссылкам работают). Нажмите, чтобы вернуть Strict-режим.",
+          choiceSelectedToast: "Вариант сохранён в «Выбрано» — он отправится при нажатии «Одобрить»."
+        }
+      };
+
+      function safeStorageGet(key) {
+        try {
+          return localStorage.getItem(key);
+        } catch (_) {
+          return null;
+        }
+      }
+
+      function safeStorageSet(key, value) {
+        try {
+          localStorage.setItem(key, value);
+        } catch (_) {}
+      }
+
+      const channelToken = typeof boot.channelToken === "string" ? boot.channelToken : "";
+      let iframePort = null;
+      let handshakeAccepted = false;
+      let lang = safeStorageGet("spotter_lang") === "ru" ? "ru" : "en";
+      let pickerEnabled = false;
+      let savedScrollY = 0;
+      let activityCollapsed = true;
+      let allowLocalJs = Boolean(boot.allowLocalJs);
+      let scriptCount = Number(boot.scriptCount || 0);
+      let rawChoices = [];
+      let dismissedChoiceKeys = new Set();
+      let approvedDismissedKeys = new Set();
+      let uncheckedChoices = [];
+      let approvedUncheckedChoices = [];
+      let pendingRestoreChoices = null;
+      let pendingRestoreUnchecked = null;
+      let awaitingChoicesRestore = false;
+      let approvedAwaitingReload = false;
+      const rawBasePath = boot.rawBasePath || ("/raw/" + boot.sessionId + "/");
+
+      function choicesMatch(a, b) {
+        if (!a || !b || a.formId !== b.formId) return false;
+        if (a.inputId && b.inputId && a.inputId === b.inputId && (a.kind || "") === (b.kind || "")) {
+          return true;
+        }
+        if (
+          a.group && b.group && a.group === b.group &&
+          a.value && b.value && a.value === b.value &&
+          String(a.value).toLowerCase() !== "on" &&
+          (a.kind || "") === (b.kind || "")
+        ) {
+          return true;
+        }
+        return (
+          (a.kind || "") === (b.kind || "") &&
+          (a.group || "") === (b.group || "") &&
+          (a.question || "") === (b.question || "") &&
+          (a.label || "") === (b.label || "")
+        );
+      }
+
+      function addUncheckedChoice(choice, targetList) {
+        if (!choice || typeof choice !== "object") return;
+        const list = targetList || uncheckedChoices;
+        const copy = {
+          kind: choice.kind || "",
+          inputId: choice.inputId || "",
+          formId: choice.formId || "",
+          group: choice.group || "",
+          question: choice.question || "",
+          label: choice.label || "",
+          value: choice.value || ""
+        };
+        if (!list.some((existing) => choicesMatch(existing, copy))) {
+          list.push(copy);
+        }
+      }
+
+      function removeMatchingFromList(list, choice) {
+        if ((choice.kind || "") === "radio" && choice.group) {
+          return list.filter(
+            (existing) => !((existing.kind || "") === "radio" && existing.group === choice.group &&
+              existing.formId === choice.formId)
+          );
+        }
+        return list.filter((existing) => !choicesMatch(existing, choice));
+      }
+
+      function removeUncheckedChoice(choice) {
+        if (!choice || typeof choice !== "object") return;
+        uncheckedChoices = removeMatchingFromList(uncheckedChoices, choice);
+        approvedUncheckedChoices = removeMatchingFromList(approvedUncheckedChoices, choice);
+      }
+      let drafts = [];
+      let displayedRevision = null;
+      let agentStatus = boot.initialStatus || "offline";
+      let agentMessages = Array.isArray(boot.agentMessages) ? boot.agentMessages.slice() : [];
+      let sentHistory = Array.isArray(boot.sentHistory) ? boot.sentHistory.slice() : [];
+
+      const iframe = document.getElementById("artifact");
+      const fileNameEl = document.getElementById("fileName");
+      const jsToggleBtn = document.getElementById("jsToggleBtn");
+      const inspectBtn = document.getElementById("inspectBtn");
+      const reloadBtn = document.getElementById("reloadBtn");
+      const langBtn = document.getElementById("langBtn");
+      const statusBadge = document.getElementById("statusBadge");
+      const statusLabel = document.getElementById("statusLabel");
+      const activityToggle = document.getElementById("activityToggle");
+      const activityTitle = document.getElementById("activityTitle");
+      const activityCount = document.getElementById("activityCount");
+      const activityBody = document.getElementById("activityBody");
+      const choicesSection = document.getElementById("choicesSection");
+      const choicesTitle = document.getElementById("choicesTitle");
+      const choicesCount = document.getElementById("choicesCount");
+      const choicesList = document.getElementById("choicesList");
+      const choicesHint = document.getElementById("choicesHint");
+      const draftsTitle = document.getElementById("draftsTitle");
+      const draftsCount = document.getElementById("draftsCount");
+      const draftsList = document.getElementById("draftsList");
+      const generalInput = document.getElementById("generalInput");
+      const sendBtn = document.getElementById("sendBtn");
+      const approveBtn = document.getElementById("approveBtn");
+      const toastEl = document.getElementById("toast");
+
+      fileNameEl.textContent = boot.fileName;
+      fileNameEl.title = boot.filePath;
+
+      function t(key) {
+        return (I18N[lang] && I18N[lang][key]) || I18N.en[key] || key;
+      }
+
+      function resetIframeChannel() {
+        displayedRevision = null;
+        approveBtn.disabled = true;
+        if (iframePort) {
+          try {
+            iframePort.close();
+          } catch (_) {}
+          iframePort = null;
+        }
+        handshakeAccepted = false;
+      }
+
+      function postToIframe(msg) {
+        if (iframePort) {
+          iframePort.postMessage(msg);
+        }
+      }
+
+      function syncPins() {
+        postToIframe({
+          type: "spotter:sync_pins",
+          pins: drafts.map((d, idx) => ({
+            id: d.id,
+            index: idx + 1,
+            selector: d.selector
+          }))
+        });
+      }
+
+      function showToast(msg, isError) {
+        toastEl.textContent = msg;
+        toastEl.style.color = isError ? "#fca5a5" : "#86efac";
+        if (msg) {
+          setTimeout(() => {
+            if (toastEl.textContent === msg) {
+              toastEl.textContent = "";
+            }
+          }, 3500);
+        }
+      }
+
+      function renderStatus() {
+        statusBadge.className = "status-badge status-" + agentStatus;
+        statusLabel.textContent = t(agentStatus);
+      }
+
+      function formatTime(ts) {
+        if (!ts) return "";
+        const d = new Date(ts * 1000);
+        return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      }
+
+      function renderActivity() {
+        const items = [];
+        agentMessages.forEach((m) => items.push({ type: "agent", ts: m.ts || 0, text: m.text }));
+        sentHistory.forEach((b) => items.push({
+          type: "sent",
+          ts: b.ts || 0,
+          kind: b.kind,
+          general_message: b.general_message,
+          count: (b.annotations || []).length,
+          choiceCount: (b.choices || []).length
+        }));
+        items.sort((a, b) => a.ts - b.ts);
+
+        activityTitle.textContent = t("activity");
+        activityCount.textContent = String(items.length);
+        activityBody.classList.toggle("collapsed", activityCollapsed);
+        activityBody.innerHTML = "";
+
+        items.forEach((item) => {
+          const el = document.createElement("div");
+          el.className = "feed-item " + item.type;
+
+          const meta = document.createElement("div");
+          meta.className = "feed-meta";
+          const label = document.createElement("span");
+          if (item.type === "agent") {
+            label.textContent = t("agentSaid");
+          } else {
+            label.textContent = item.kind === "approved" ? t("sentApproved") : t("sentFeedback");
+          }
+          const timeEl = document.createElement("span");
+          timeEl.textContent = formatTime(item.ts);
+          meta.append(label, timeEl);
+
+          const body = document.createElement("div");
+          if (item.type === "agent") {
+            body.textContent = item.text;
+          } else {
+            const parts = [];
+            if (item.general_message) parts.push(item.general_message);
+            if (item.choiceCount > 0) parts.push(item.choiceCount + " " + t("choicesShort"));
+            if (item.count > 0) parts.push(item.count + " " + t("annotationsShort"));
+            body.textContent = parts.join(" · ") || "—";
+          }
+          el.append(meta, body);
+          activityBody.appendChild(el);
+        });
+        activityBody.scrollTop = activityBody.scrollHeight;
+      }
+
+      function renderDrafts(focusId) {
+        draftsTitle.textContent = t("drafts");
+        draftsCount.textContent = String(drafts.length);
+        draftsList.innerHTML = "";
+
+        if (drafts.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "empty-state";
+          empty.textContent = t("emptyDrafts");
+          draftsList.appendChild(empty);
+          return;
+        }
+
+        drafts.forEach((draft, idx) => {
+          const card = document.createElement("div");
+          card.className = "card";
+          card.dataset.id = draft.id;
+
+          card.addEventListener("mouseenter", () => {
+            postToIframe({ type: "spotter:highlight", selector: draft.selector, scrollIntoView: false });
+          });
+          card.addEventListener("mouseleave", () => {
+            postToIframe({ type: "spotter:highlight", selector: null, scrollIntoView: false });
+          });
+          card.addEventListener("click", (ev) => {
+            if (ev.target.closest("button, textarea")) return;
+            postToIframe({ type: "spotter:highlight", selector: draft.selector, scrollIntoView: true });
+          });
+
+          const top = document.createElement("div");
+          top.className = "card-top";
+
+          const badges = document.createElement("div");
+          badges.className = "card-badges";
+          const pin = document.createElement("span");
+          pin.className = "pin-num";
+          pin.textContent = "#" + (idx + 1);
+          const kind = document.createElement("span");
+          kind.className = "kind-pill";
+          kind.textContent = draft.kind === "text" ? t("kindText") : t("kindElement");
+          badges.append(pin, kind);
+
+          const actions = document.createElement("div");
+          actions.className = "card-actions";
+          const editBtn = document.createElement("button");
+          editBtn.type = "button";
+          editBtn.className = "icon-btn";
+          editBtn.textContent = t("edit");
+          editBtn.addEventListener("click", () => {
+            draft.editText ??= draft.comment;
+            renderDrafts(draft.id);
+          });
+
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "icon-btn delete";
+          delBtn.textContent = t("delete");
+          delBtn.addEventListener("click", () => {
+            drafts = drafts.filter((d) => d.id !== draft.id);
+            postToIframe({ type: "spotter:highlight", selector: null, scrollIntoView: false });
+            renderDrafts();
+            syncPins();
+          });
+
+          actions.append(editBtn, delBtn);
+          top.append(badges, actions);
+          card.appendChild(top);
+
+          if (draft.heading) {
+            const sec = document.createElement("div");
+            sec.className = "card-section";
+            sec.textContent = draft.heading;
+            card.appendChild(sec);
+          }
+
+          if (draft.quote) {
+            const q = document.createElement("div");
+            q.className = "card-quote";
+            q.textContent = draft.quote;
+            card.appendChild(q);
+          }
+
+          if (draft.editText !== undefined) {
+            const ta = document.createElement("textarea");
+            ta.className = "card-edit-area";
+            ta.value = draft.editText;
+            ta.addEventListener("input", () => { draft.editText = ta.value; });
+
+            const saveEdit = () => {
+              const val = ta.value.trim();
+              if (val) {
+                draft.comment = val;
+              }
+              delete draft.editText;
+              renderDrafts();
+            };
+
+            ta.addEventListener("keydown", (ev) => {
+              if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+                ev.preventDefault();
+                saveEdit();
+              } else if (ev.key === "Escape") {
+                delete draft.editText;
+                renderDrafts();
+              }
+            });
+
+            const editActions = document.createElement("div");
+            editActions.className = "card-edit-actions";
+            const cancelBtn = document.createElement("button");
+            cancelBtn.type = "button";
+            cancelBtn.textContent = t("cancel");
+            cancelBtn.addEventListener("click", () => {
+              delete draft.editText;
+              renderDrafts();
+            });
+            const saveBtn = document.createElement("button");
+            saveBtn.type = "button";
+            saveBtn.className = "primary";
+            saveBtn.textContent = t("save");
+            saveBtn.addEventListener("click", saveEdit);
+
+            editActions.append(cancelBtn, saveBtn);
+            card.append(ta, editActions);
+            if (draft.id === focusId) setTimeout(() => ta.focus(), 0);
+          } else {
+            const comment = document.createElement("div");
+            comment.className = "card-comment";
+            comment.textContent = draft.comment;
+            comment.addEventListener("dblclick", () => {
+              draft.editText ??= draft.comment;
+              renderDrafts(draft.id);
+            });
+            card.appendChild(comment);
+          }
+
+          draftsList.appendChild(card);
+        });
+      }
+
+      function getActiveChoices() {
+        return rawChoices.filter(
+          (c) => c && c.label && !dismissedChoiceKeys.has(c.key) && !approvedDismissedKeys.has(c.key)
+        );
+      }
+
+      function renderChoices() {
+        const active = getActiveChoices();
+        choicesTitle.textContent = t("choicesTitle");
+        choicesCount.textContent = String(active.length);
+        choicesHint.textContent = t("choicesHint");
+        choicesSection.classList.toggle("visible", active.length > 0);
+        choicesList.innerHTML = "";
+        active.forEach((choice) => {
+          const chip = document.createElement("div");
+          chip.className = "choice-chip";
+
+          const textWrap = document.createElement("div");
+          textWrap.className = "choice-chip-text";
+          if (choice.question) {
+            const q = document.createElement("span");
+            q.className = "choice-chip-q";
+            q.textContent = choice.question;
+            textWrap.appendChild(q);
+          }
+          const l = document.createElement("span");
+          l.className = "choice-chip-l";
+          l.textContent = choice.label;
+          textWrap.appendChild(l);
+
+          const removeBtn = document.createElement("button");
+          removeBtn.type = "button";
+          removeBtn.className = "icon-btn delete";
+          removeBtn.textContent = "×";
+          removeBtn.addEventListener("click", () => {
+            dismissedChoiceKeys.add(choice.key);
+            addUncheckedChoice(choice);
+            postToIframe({ type: "spotter:uncheck_choice", choice: Object.assign({}, choice) });
+            renderChoices();
+          });
+
+          chip.append(textWrap, removeBtn);
+          choicesList.appendChild(chip);
+        });
+      }
+
+      function renderJsToggle() {
+        if (allowLocalJs) {
+          jsToggleBtn.className = "js-on";
+          jsToggleBtn.disabled = false;
+          jsToggleBtn.textContent = t("jsLocalOn");
+          jsToggleBtn.title = t("jsLocalOnTip");
+        } else if (scriptCount > 0) {
+          jsToggleBtn.className = "js-blocked";
+          jsToggleBtn.disabled = false;
+          jsToggleBtn.textContent = t("jsBlocked").replace("{n}", String(scriptCount));
+          jsToggleBtn.title = t("jsBlockedTip");
+        } else {
+          jsToggleBtn.className = "js-none";
+          jsToggleBtn.disabled = true;
+          jsToggleBtn.textContent = t("jsNone");
+          jsToggleBtn.title = t("jsNoneTip");
+        }
+      }
+
+      function renderTexts() {
+        renderJsToggle();
+        inspectBtn.textContent = t("inspect");
+        inspectBtn.classList.toggle("active", pickerEnabled);
+        reloadBtn.textContent = t("reload");
+        langBtn.textContent = lang === "en" ? "EN / RU" : "RU / EN";
+        generalInput.placeholder = t("generalPlaceholder");
+        sendBtn.textContent = t("send");
+        approveBtn.textContent = t("approve");
+        renderStatus();
+        renderActivity();
+        renderChoices();
+        renderDrafts();
+      }
+
+      function setPicker(enabled) {
+        pickerEnabled = Boolean(enabled);
+        inspectBtn.classList.toggle("active", pickerEnabled);
+        postToIframe({ type: "spotter:set_picker", enabled: pickerEnabled });
+      }
+
+      function reloadIframe() {
+        if (!awaitingChoicesRestore) {
+          const active = getActiveChoices();
+          const combinedUnchecked = uncheckedChoices.concat(approvedUncheckedChoices);
+          pendingRestoreChoices = active.length > 0 ? active.map((c) => Object.assign({}, c)) : null;
+          pendingRestoreUnchecked = combinedUnchecked.length > 0 ? combinedUnchecked.map((c) => Object.assign({}, c)) : null;
+        }
+        awaitingChoicesRestore = Boolean(
+          (pendingRestoreChoices && pendingRestoreChoices.length > 0) ||
+          (pendingRestoreUnchecked && pendingRestoreUnchecked.length > 0)
+        );
+        resetIframeChannel();
+        iframe.src = rawBasePath + "?t=" + Date.now();
+      }
+
+      async function apiPost(endpoint, payload) {
+        const resp = await fetch("/api/sessions/" + boot.sessionId + "/" + endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Spotter-Token": boot.token
+          },
+          body: JSON.stringify(payload)
+        });
+        if (resp.status === 409 && endpoint === "approve") {
+          reloadIframe();
+          throw new Error(t("staleApproval"));
+        }
+        if (!resp.ok) {
+          const text = await resp.text();
+          throw new Error(text || ("HTTP " + resp.status));
+        }
+        return resp.json();
+      }
+
+      function commitActiveEdits() {
+        for (const draft of drafts) {
+          if (draft.editText === undefined) continue;
+          draft.comment = draft.editText.trim() || draft.comment;
+          delete draft.editText;
+        }
+        renderDrafts();
+      }
+
+      async function submitReview(approve) {
+        if (sendBtn.disabled) return;
+        if (approve && (!displayedRevision || awaitingChoicesRestore)) return;
+        commitActiveEdits();
+        const text = generalInput.value;
+        if (!approve && !text.trim() && drafts.length === 0) {
+          showToast(t("errorEmpty"), true);
+          return;
+        }
+        const sent = new Map(drafts.map((draft) => [draft.id, draft.comment]));
+        const annotations = drafts.map(({ kind, quote, heading, selector, html_snippet, comment }) => ({
+          kind, quote, heading, selector, html_snippet, comment
+        }));
+        const activeChoices = approve ? getActiveChoices() : [];
+        const payload = approve ? {
+          revision: displayedRevision,
+          message: text.trim(),
+          annotations,
+          choices: activeChoices.map(({ question, label, value, group, kind, formId }) => ({
+            question: question || "",
+            label,
+            value: value || "",
+            group: group || "",
+            form_id: formId || "",
+            kind: kind || ""
+          }))
+        } : { general_message: text.trim(), annotations };
+
+        sendBtn.disabled = true;
+        approveBtn.disabled = true;
+        try {
+          const res = await apiPost(approve ? "approve" : "feedback", payload);
+          // The user may have added notes, reopened an editor or changed a selection in flight.
+          drafts = drafts.filter((d) => d.editText !== undefined || sent.get(d.id) !== d.comment);
+          if (generalInput.value === text) generalInput.value = "";
+          if (approve && displayedRevision === payload.revision) {
+            const current = getActiveChoices();
+            for (const c of activeChoices) {
+              if (!current.some((item) => item.key === c.key && choicesMatch(item, c))) continue;
+              approvedDismissedKeys.add(c.key);
+              addUncheckedChoice(c, approvedUncheckedChoices);
+              postToIframe({ type: "spotter:uncheck_choice", choice: Object.assign({}, c) });
+            }
+            approvedAwaitingReload = getActiveChoices().length === 0;
+            renderChoices();
+          }
+          if (res.batch) sentHistory.push(res.batch);
+          renderDrafts();
+          renderActivity();
+          postToIframe({ type: "spotter:highlight", selector: null, scrollIntoView: false });
+          syncPins();
+          showToast(t(approve ? "approvedToast" : "sentToast"), false);
+        } catch (err) {
+          showToast(String(err), true);
+        } finally {
+          sendBtn.disabled = false;
+          approveBtn.disabled = !displayedRevision || awaitingChoicesRestore;
+        }
+      }
+
+      async function handleToggleJs() {
+        if (!allowLocalJs && scriptCount <= 0) return;
+        jsToggleBtn.disabled = true;
+        try {
+          const res = await apiPost("settings", { allow_local_js: !allowLocalJs });
+          const nextAllow = Boolean(res.allow_local_js);
+          const changed = nextAllow !== allowLocalJs;
+          allowLocalJs = nextAllow;
+          if (typeof res.script_count === "number") scriptCount = res.script_count;
+          renderJsToggle();
+          if (changed) {
+            reloadIframe();
+          }
+        } catch (err) {
+          showToast(String(err), true);
+          renderJsToggle();
+        }
+      }
+
+      draftsList.addEventListener("mouseleave", () => {
+        postToIframe({ type: "spotter:highlight", selector: null, scrollIntoView: false });
+      });
+
+      jsToggleBtn.addEventListener("click", handleToggleJs);
+      inspectBtn.addEventListener("click", () => setPicker(!pickerEnabled));
+      reloadBtn.addEventListener("click", reloadIframe);
+      langBtn.addEventListener("click", () => {
+        lang = lang === "en" ? "ru" : "en";
+        safeStorageSet("spotter_lang", lang);
+        renderTexts();
+        postToIframe({ type: "spotter:set_lang", lang });
+      });
+      activityToggle.addEventListener("click", () => {
+        activityCollapsed = !activityCollapsed;
+        renderActivity();
+      });
+      sendBtn.addEventListener("click", () => submitReview(false));
+      approveBtn.addEventListener("click", () => submitReview(true));
+
+      generalInput.addEventListener("keydown", (ev) => {
+        if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+          ev.preventDefault();
+          if (sendBtn.disabled) return;
+          submitReview(false);
+        }
+      });
+
+      function isTextEditable(el) {
+        if (!el) return false;
+        if (el.isContentEditable) return true;
+        const tag = el.tagName;
+        if (tag === "TEXTAREA" || tag === "SELECT") return true;
+        if (tag === "INPUT") {
+          const inputType = (el.type || "text").toLowerCase();
+          return !["radio", "checkbox", "button", "submit", "reset", "range", "color"].includes(inputType);
+        }
+        return false;
+      }
+
+      document.addEventListener("keydown", (ev) => {
+        if (isTextEditable(ev.target)) {
+          return;
+        }
+        if (ev.key === "Escape" && pickerEnabled) {
+          ev.preventDefault();
+          setPicker(false);
+          return;
+        }
+        if ((ev.code === "KeyI" || ev.key === "i" || ev.key === "I") && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+          ev.preventDefault();
+          setPicker(!pickerEnabled);
+        }
+      });
+
+      function handleIframeMessage(msg) {
+        if (!msg || typeof msg !== "object") return;
+
+        if (msg.type === "spotter:ready") {
+          displayedRevision = msg.revision;
+          approveBtn.disabled = sendBtn.disabled || !displayedRevision || awaitingChoicesRestore;
+          postToIframe({ type: "spotter:set_lang", lang });
+          postToIframe({ type: "spotter:set_picker", enabled: pickerEnabled });
+          postToIframe({ type: "spotter:restore_scroll", y: savedScrollY });
+          if (
+            (pendingRestoreChoices && pendingRestoreChoices.length > 0) ||
+            (pendingRestoreUnchecked && pendingRestoreUnchecked.length > 0)
+          ) {
+            postToIframe({
+              type: "spotter:restore_choices",
+              choices: pendingRestoreChoices || [],
+              unchecked: pendingRestoreUnchecked || []
+            });
+          }
+          syncPins();
+        } else if (msg.type === "spotter:open_link" && typeof msg.url === "string") {
+          try {
+            const parsed = new URL(msg.url);
+            if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return;
+            let targetUrl = parsed.href;
+            if (parsed.origin === window.location.origin) {
+              if (parsed.pathname.startsWith(rawBasePath)) {
+                const rel = parsed.pathname.slice(rawBasePath.length);
+                targetUrl = "/raw/" + boot.sessionId + "/" + rel + parsed.search + parsed.hash;
+              } else {
+                return;
+              }
+            }
+            window.open(targetUrl, "_blank", "noopener,noreferrer");
+          } catch (_) {}
+        } else if (msg.type === "spotter:csp_script_blocked") {
+          if (!allowLocalJs && typeof msg.count === "number" && msg.count > scriptCount) {
+            scriptCount = msg.count;
+            renderJsToggle();
+          }
+        } else if (msg.type === "spotter:scroll") {
+          if (typeof msg.y === "number") {
+            savedScrollY = msg.y;
+          }
+        } else if (msg.type === "spotter:picker_state") {
+          pickerEnabled = Boolean(msg.enabled);
+          inspectBtn.classList.toggle("active", pickerEnabled);
+        } else if (msg.type === "spotter:add_annotation" && msg.payload && typeof msg.payload === "object") {
+          const p = msg.payload;
+          const kind = p.kind === "text" || p.kind === "element" ? p.kind : null;
+          const comment = typeof p.comment === "string" ? p.comment.trim() : "";
+          if (!kind || !comment) return;
+          const item = {
+            id: "ann_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
+            kind,
+            quote: typeof p.quote === "string" ? p.quote : "",
+            heading: typeof p.heading === "string" ? p.heading : "",
+            selector: typeof p.selector === "string" ? p.selector : "",
+            html_snippet: typeof p.html_snippet === "string" ? p.html_snippet : "",
+            comment
+          };
+          drafts.push(item);
+          renderDrafts();
+          syncPins();
+        } else if (msg.type === "spotter:choices" && Array.isArray(msg.choices)) {
+          const userChanged = Boolean(msg.changedKey || msg.changedGroup);
+          if (awaitingChoicesRestore && !msg.restored && !userChanged) {
+            return;
+          }
+          if (msg.restored || userChanged) {
+            awaitingChoicesRestore = false;
+            pendingRestoreChoices = null;
+            pendingRestoreUnchecked = null;
+          }
+          if (msg.changedChoice) {
+            removeUncheckedChoice(msg.changedChoice);
+          }
+          if (msg.uncheckedChoice) {
+            addUncheckedChoice(msg.uncheckedChoice);
+          }
+          rawChoices = msg.choices;
+          approveBtn.disabled = sendBtn.disabled || !displayedRevision || awaitingChoicesRestore;
+          if (msg.changedKey && !msg.uncheckedChoice) {
+            dismissedChoiceKeys.delete(msg.changedKey);
+            approvedDismissedKeys.delete(msg.changedKey);
+          }
+          renderChoices();
+          if (userChanged && !msg.uncheckedChoice) {
+            approvedAwaitingReload = false;
+            [choicesSection, approveBtn].forEach((el) => {
+              if (!el) return;
+              el.classList.remove("pulse-highlight");
+              void el.offsetWidth;
+              el.classList.add("pulse-highlight");
+              setTimeout(() => el.classList.remove("pulse-highlight"), 1400);
+            });
+            showToast(t("choiceSelectedToast"), false);
+          }
+        } else if (msg.type === "spotter:focus_annotation" && msg.id) {
+          const card = draftsList.querySelector('[data-id="' + CSS.escape(msg.id) + '"]');
+          if (card) {
+            card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            card.classList.add("flash");
+            setTimeout(() => card.classList.remove("flash"), 1200);
+          }
+        }
+      }
+
+      window.addEventListener("message", (event) => {
+        if (event.source !== iframe.contentWindow) return;
+        const msg = event.data;
+        if (!msg || typeof msg !== "object") return;
+        if (
+          !handshakeAccepted &&
+          msg.type === "spotter:handshake" &&
+          msg._spotterChannel === channelToken &&
+          event.ports &&
+          event.ports[0]
+        ) {
+          handshakeAccepted = true;
+          iframePort = event.ports[0];
+          iframePort.addEventListener("message", (ev) => handleIframeMessage(ev.data));
+          iframePort.start();
+        }
+      });
+
+      const es = new EventSource("/events/" + boot.sessionId);
+      es.addEventListener("reload", (ev) => {
+        try {
+          const data = JSON.parse(ev.data);
+          if (data && typeof data.script_count === "number") scriptCount = data.script_count;
+          if (data && typeof data.allow_local_js === "boolean") allowLocalJs = data.allow_local_js;
+          renderJsToggle();
+        } catch (_) {}
+        approvedDismissedKeys.clear();
+        approvedUncheckedChoices = [];
+        if (approvedAwaitingReload) {
+          approvedAwaitingReload = false;
+          rawChoices = [];
+          pendingRestoreChoices = null;
+          pendingRestoreUnchecked = null;
+          awaitingChoicesRestore = false;
+          renderChoices();
+        }
+        reloadIframe();
+      });
+      es.addEventListener("settings", (ev) => {
+        try {
+          const data = JSON.parse(ev.data);
+          const prevAllow = allowLocalJs;
+          if (data && typeof data.script_count === "number") scriptCount = data.script_count;
+          if (data && typeof data.allow_local_js === "boolean") allowLocalJs = data.allow_local_js;
+          renderJsToggle();
+          if (allowLocalJs !== prevAllow) {
+            reloadIframe();
+          }
+        } catch (_) {}
+      });
+      es.addEventListener("agent_status", (ev) => {
+        try {
+          const data = JSON.parse(ev.data);
+          if (data && data.status) {
+            agentStatus = data.status;
+            renderStatus();
+          }
+        } catch (_) {}
+      });
+      es.addEventListener("agent_message", (ev) => {
+        try {
+          const data = JSON.parse(ev.data);
+          if (data && data.text) {
+            agentMessages.push(data);
+            activityCollapsed = false;
+            renderActivity();
+          }
+        } catch (_) {}
+      });
+      es.onerror = () => {
+        agentStatus = "offline";
+        renderStatus();
+      };
+
+      renderTexts();
+      resetIframeChannel();
+      iframe.src = rawBasePath;
+    })();
+  </script>
+</body>
+</html>
