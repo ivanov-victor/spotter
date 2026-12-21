@@ -7,8 +7,16 @@
     writable: false,
     enumerable: false
   });
+  const _currentScript = document.currentScript;
+  if (_currentScript && _currentScript.parentNode) {
+    _currentScript.parentNode.removeChild(_currentScript);
+  }
   const _parentPostMessage = window.parent.postMessage.bind(window.parent);
   const _channelToken = "__SPOTTER_CHANNEL_TOKEN__";
+  const _mc = new MessageChannel();
+  const _port = _mc.port1;
+  const _portPostMessage = MessagePort.prototype.postMessage.bind(_port);
+  _parentPostMessage({ type: "spotter:handshake", _spotterChannel: _channelToken }, "*", [_mc.port2]);
 
   const I18N = {
     en: {
@@ -121,7 +129,7 @@
   }
 
   function postToShell(msg) {
-    _parentPostMessage(Object.assign({ _spotterChannel: _channelToken }, msg), "*");
+    _portPostMessage(msg);
   }
 
   function normalizeText(raw, limit) {
@@ -161,6 +169,7 @@
 
   function buildSelector(el) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return "";
+    if (el === document.documentElement) return "html";
     if (el.id && document.querySelectorAll("#" + CSS.escape(el.id)).length === 1) {
       return "#" + CSS.escape(el.id);
     }
@@ -200,18 +209,22 @@
     return parts.join(" > ");
   }
 
-  function findNearestHeading(el) {
+  function findNearestHeading(el, opts) {
     if (!el) return "";
-    if (el.matches && el.matches("h1, h2, h3")) {
+    const excludeLabels = Boolean(opts && opts.excludeLabels);
+    if (!excludeLabels && el.matches && el.matches("h1, h2, h3")) {
       return normalizeText(el.innerText || el.textContent, 120);
     }
-    if (el.querySelector) {
+    if (!excludeLabels && el.querySelector) {
       const inner = el.querySelector("h1, h2, h3");
       if (inner) return normalizeText(inner.innerText || inner.textContent, 120);
     }
     const headings = Array.from(document.querySelectorAll("h1, h2, h3"));
     let nearest = "";
     for (const h of headings) {
+      if (excludeLabels && (h.closest("label") || h.closest("[data-spotter-choice]"))) {
+        continue;
+      }
       if (h === el || h.contains(el) || el.contains(h)) {
         return normalizeText(h.innerText || h.textContent, 120);
       }
@@ -433,27 +446,6 @@
       return;
     }
     if (!pickerEnabled && !ev.altKey) {
-      const link = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
-      if (link) {
-        const rawHref = (link.getAttribute("href") || "").trim();
-        if (!rawHref || rawHref.startsWith("#")) return;
-        try {
-          const url = new URL(rawHref, window.location.href);
-          if (url.protocol === "http:" || url.protocol === "https:") {
-            if (
-              url.origin === window.location.origin &&
-              url.pathname === window.location.pathname &&
-              url.search === window.location.search &&
-              url.hash
-            ) {
-              return;
-            }
-            ev.preventDefault();
-            ev.stopPropagation();
-            window.open(url.href, "_blank", "noopener,noreferrer");
-          }
-        } catch (_) {}
-      }
       return;
     }
 
@@ -464,6 +456,40 @@
     hideHover();
     openPopover(buildDraft("element", target), target.getBoundingClientRect(), target);
   }, true);
+
+  document.addEventListener("click", (ev) => {
+    if (ev.defaultPrevented || ev.composedPath().includes(host) || pickerEnabled || ev.altKey || pendingDraft) {
+      return;
+    }
+    const link = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
+    if (!link || link.hasAttribute("download")) return;
+    const rawHref = (link.getAttribute("href") || "").trim();
+    if (!rawHref || rawHref.startsWith("#")) return;
+    try {
+      const url = new URL(rawHref, window.location.href);
+      if (url.protocol === "http:" || url.protocol === "https:") {
+        if (
+          url.origin === window.location.origin &&
+          url.pathname === window.location.pathname &&
+          url.search === window.location.search &&
+          url.hash
+        ) {
+          return;
+        }
+        ev.preventDefault();
+        postToShell({ type: "spotter:open_link", url: url.href });
+      }
+    } catch (_) {}
+  }, false);
+
+  let cspScriptViolations = 0;
+  document.addEventListener("securitypolicyviolation", (ev) => {
+    const dir = ev.effectiveDirective || ev.violatedDirective || "";
+    if (dir.startsWith("script-src")) {
+      cspScriptViolations += 1;
+      postToShell({ type: "spotter:csp_script_blocked", count: cspScriptViolations });
+    }
+  });
 
   document.addEventListener("mouseup", (ev) => {
     if (ev.composedPath().includes(host) || pickerEnabled || ev.altKey) return;
@@ -589,11 +615,9 @@
 
   window.addEventListener("resize", schedulePinRender, { passive: true });
 
-  window.addEventListener("message", (event) => {
-    if (event.source !== window.parent) return;
+  _port.addEventListener("message", (event) => {
     const msg = event.data;
     if (!msg || typeof msg !== "object") return;
-    if (msg._spotterChannel !== _channelToken) return;
 
     if (msg.type === "spotter:set_lang" && msg.lang) {
       lang = msg.lang === "ru" ? "ru" : "en";
@@ -660,6 +684,7 @@
       }
     }
   });
+  _port.start();
 
   const interactedGroups = new Set();
   const interactedInputs = new Set();
@@ -712,7 +737,15 @@
       const q = holder.getAttribute("data-spotter-question");
       if (q) return normalizeText(q, 120);
     }
-    const heading = findNearestHeading(input);
+    const fs = input.closest("fieldset");
+    if (fs) {
+      const legend = fs.querySelector(":scope > legend") || fs.querySelector("legend");
+      if (legend) {
+        const legendText = normalizeText(legend.innerText || legend.textContent, 120);
+        if (legendText) return legendText;
+      }
+    }
+    const heading = findNearestHeading(input, { excludeLabels: true });
     if (heading) return heading;
     return input.name || "";
   }

@@ -848,7 +848,9 @@ def test_frontend_assets_contain_choice_and_selector_fixes() -> None:
     assert "_parentPostMessage" in inject_js
     assert "DOMContentLoaded" in inject_js
     assert 'attachShadow({ mode: "closed" })' in inject_js
-    assert "event.source !== window.parent" in inject_js
+    assert "new MessageChannel()" in inject_js
+    assert "spotter:handshake" in inject_js
+    assert "document.currentScript" in inject_js
     assert "rect.bottom < 0" in inject_js
     assert 'createElement("spotter-overlay")' in inject_js
     assert "all: initial !important" in inject_js
@@ -868,7 +870,12 @@ def test_frontend_assets_contain_choice_and_selector_fixes() -> None:
     assert "changedInput.type === \"radio\" && changedInput.name" in inject_js
     assert "_spotterChannel" in inject_js
     assert "_spotterChannel" in shell_html
-    assert "window.open(url.href, \"_blank\", \"noopener,noreferrer\")" in inject_js
+    assert "spotter:open_link" in inject_js
+    assert "spotter:open_link" in shell_html
+    assert "securitypolicyviolation" in inject_js
+    assert "commitActiveEdit" in shell_html
+    assert "approvedDismissedKeys" in shell_html
+    assert 'ev.key === "Escape"' in shell_html
     assert 'el.querySelector("h1, h2, h3")' in inject_js
     assert "capture: true" in inject_js
     assert "scrollFlushTimer" in inject_js
@@ -1010,7 +1017,7 @@ def test_view_cookie_auth_one_time_key_raw_secret_and_html_only(isolated_env) ->
         # Clean /view/{sid} succeeds with cookie and exposes scoped viewer_token (NOT master token).
         r_view = client.get(f"{base}/view/{sid}")
         assert r_view.status_code == 200
-        bm = re.search(r'"rawBasePath": "(/raw/[^"]+/)"', r_view.text)
+        bm = re.search(r'"rawBasePath": "(/raw-s/[^"]+/)"', r_view.text)
         assert bm is not None
         raw_base = bm.group(1)
 
@@ -1076,7 +1083,7 @@ def test_view_cookie_auth_one_time_key_raw_secret_and_html_only(isolated_env) ->
     assert httpx.get(f"{base}{raw_base}", timeout=5.0).status_code == 200
     assert httpx.get(f"{base}{raw_base}s.css", timeout=5.0).status_code == 200
     # Wrong raw_secret is rejected.
-    assert httpx.get(f"{base}/raw/{sid}/s/wrongsecret/", timeout=5.0).status_code == 403
+    assert httpx.get(f"{base}/raw-s/{sid}/wrongsecret/", timeout=5.0).status_code == 403
 
 
 def test_symlink_to_dotfile_blocked_and_script_counter_cdata(isolated_env) -> None:
@@ -1383,3 +1390,187 @@ def test_idle_shutdown_respects_active_sse_viewer(tmp_path: Path) -> None:
         assert exited
     finally:
         _run_cli(["stop"], env, timeout=5.0)
+
+
+def test_all_13_audit_fixes_inprocess(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    import http.client
+    from unittest.mock import MagicMock
+
+    from pydantic import ValidationError
+
+    from spotter import compute_code_hash
+    from spotter.cli import _cmd_stop, _is_daemon_healthy, _is_spotter_daemon_pid
+    from spotter.daemon import (
+        _env_float,
+        _inject_script_into_html,
+        count_artifact_scripts,
+        create_app,
+    )
+    from spotter.models import ChoiceItem
+
+    assets = Path(__file__).resolve().parent.parent / "src" / "spotter" / "assets"
+    inject_js = (assets / "inject.js").read_text(encoding="utf-8")
+    shell_html = (assets / "shell.html").read_text(encoding="utf-8")
+
+    # BUG-01: currentScript removal, MessageChannel handshake, shell never sends _spotterChannel in postToIframe.
+    assert "document.currentScript" in inject_js
+    assert "_currentScript.parentNode.removeChild(_currentScript)" in inject_js
+    assert "_portPostMessage(msg)" in inject_js
+    post_to_iframe_body = shell_html.split("function postToIframe(msg)", 1)[1].split("}", 2)[0]
+    assert "_spotterChannel" not in post_to_iframe_body
+    assert "iframePort.postMessage(msg)" in post_to_iframe_body
+
+    # BUG-02: _is_daemon_healthy handles invalid types/ports/hosts and HTTPException cleanly.
+    assert _is_daemon_healthy({"host": "127.0.0.1", "port": "bad", "token": "x", "pid": 1}) is False
+    assert _is_daemon_healthy({"host": "evil.com", "port": 8000, "token": "x", "pid": 1}) is False
+    assert _is_daemon_healthy({"host": "127.0.0.1\r\n", "port": 8000, "token": "x", "pid": 1}) is False
+    assert _is_daemon_healthy({"host": "127.0.0.1", "port": True, "token": "x", "pid": 1}) is False
+
+    def _raise_bad_status(*_args, **_kwargs):
+        raise http.client.BadStatusLine("SSH-2.0-OpenSSH")
+
+    with monkeypatch.context() as mp:
+        mp.setattr("spotter.cli._http_json", _raise_bad_status)
+        assert _is_daemon_healthy({"host": "127.0.0.1", "port": 22, "token": "x", "pid": 1}) is False
+
+    # _cmd_stop cleans up corrupt daemon.json.
+    home = tmp_path / "spotter_corrupt"
+    home.mkdir()
+    dj = home / "daemon.json"
+    dj.write_text("{corrupt", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setenv("SPOTTER_HOME", str(home))
+        assert _cmd_stop(MagicMock()) == 0
+    assert not dj.exists()
+
+    # BUG-03: inject.js executes before <svg><script> and inline handlers without <head>.
+    svg_html = "<html><body><svg><script>evil()</script></svg><h1>Hi</h1></body></html>"
+    r_svg = _inject_script_into_html(svg_html, "/*INJECT*/", nonce="n1", prefer_head=True)
+    assert r_svg.index("/*INJECT*/") < r_svg.index("<svg>")
+
+    handler_html = '<html><body><img src="x" onerror="evil()"><h1>Hi</h1></body></html>'
+    r_handler = _inject_script_into_html(handler_html, "/*INJECT*/", nonce="n1", prefer_head=True)
+    assert r_handler.index("/*INJECT*/") < r_handler.index("<img")
+
+    # Still ignores <head> inside <svg>.
+    svg_head = "<svg><head></head></svg><script>evil()</script>"
+    r_svg_head = _inject_script_into_html(svg_head, "/*INJECT*/", nonce="n1", prefer_head=True)
+    assert r_svg_head.index("</svg>") < r_svg_head.index("/*INJECT*/") < r_svg_head.index("evil()")
+
+    # BUG-04: bubble-phase link handler respects defaultPrevented/download and rewrites rawBasePath.
+    assert "ev.defaultPrevented" in inject_js
+    assert 'link.hasAttribute("download")' in inject_js
+    assert "parsed.pathname.startsWith(rawBasePath)" in shell_html
+
+    # BUG-06: extractChoiceQuestion checks fieldset/legend and excludes label headings.
+    assert 'closest("fieldset")' in inject_js
+    assert "excludeLabels: true" in inject_js
+
+    # BUG-07: commitActiveEdit called in handleSend and handleApprove.
+    assert shell_html.count("commitActiveEdit();") >= 2
+
+    # BUG-09: _is_spotter_daemon_pid handles apostrophe paths.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "spotter.cli.subprocess.run",
+            lambda *_a, **_kw: MagicMock(
+                returncode=0,
+                stdout="/Users/O'Brien/projects/spotter/.venv/bin/python -m spotter.daemon\n",
+            ),
+        )
+        assert _is_spotter_daemon_pid(12345) is True
+
+    # BUG-10: event handler gaps fixed + runtime securitypolicyviolation listener.
+    assert (
+        count_artifact_scripts(
+            '<div onselectstart="return false" onmousewheel="z()" onfullscreenchange="f()"></div>'
+            '<input type="search" onsearch="s()">'
+            '<marquee onstart="m()"></marquee>'
+        )
+        == 5
+    )
+    assert 'document.addEventListener("securitypolicyviolation"' in inject_js
+
+    # BUG-11: ChoiceItem rejects blank label.
+    with pytest.raises(ValidationError):
+        ChoiceItem(label="   ", group="g", kind="radio")
+
+    # BUG-12: _env_float rejects nan/inf, buildSelector handles documentElement.
+    with monkeypatch.context() as mp:
+        mp.setenv("SPOTTER_TEST_FLOAT", "nan")
+        assert _env_float("SPOTTER_TEST_FLOAT", 1.5) == 1.5
+        mp.setenv("SPOTTER_TEST_FLOAT", "inf")
+        assert _env_float("SPOTTER_TEST_FLOAT", 2.5) == 2.5
+    assert 'if (el === document.documentElement) return "html";' in inject_js
+
+    # BUG-05, BUG-08, BUG-11 (API 422), BUG-13 (code_hash & cached assets) via ASGI transport.
+    async def _run_asgi() -> None:
+        sub_s = tmp_path / "s" / "sub"
+        sub_s.mkdir(parents=True)
+        (sub_s / "style.css").write_text("body{color:red}", encoding="utf-8")
+        page = tmp_path / "page.html"
+        page.write_text("<html><head></head><body><h1>Hi</h1></body></html>", encoding="utf-8")
+        loop_a = tmp_path / "loop_a.html"
+        loop_b = tmp_path / "loop_b.html"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+
+        app = create_app(token="master-tok", port=9999, idle_timeout=0.0)
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:9999") as client:
+            headers = {"X-Spotter-Token": "master-tok"}
+
+            # BUG-13: /api/health returns matching code_hash.
+            r_health = await client.get("/api/health")
+            assert r_health.status_code == 200
+            expected_hash = compute_code_hash()
+            assert r_health.json()["code_hash"] == expected_hash
+
+            # BUG-05: NUL byte & cyclic symlink return 400/403 (never 500).
+            r_nul = await client.post("/api/sessions/open", headers=headers, json={"path": "/tmp/a\x00.html"})
+            assert r_nul.status_code == 400
+            r_loop = await client.post("/api/sessions/open", headers=headers, json={"path": str(loop_a)})
+            assert r_loop.status_code == 403
+
+            # Open valid page.
+            r_open = await client.post("/api/sessions/open", headers=headers, json={"path": str(page)})
+            assert r_open.status_code == 200
+            sid = r_open.json()["session_id"]
+
+            # BUG-08: s/ subfolder works with auth; /raw-s/ without trailing slash redirects (307).
+            r_s_asset = await client.get(f"/raw/{sid}/s/sub/style.css", headers=headers)
+            assert r_s_asset.status_code == 200
+
+            r_view = await client.get(f"/view/{sid}", headers=headers)
+            assert r_view.status_code == 200
+            m = re.search(r'"rawBasePath": "(/raw-s/[^"]+/)"', r_view.text)
+            assert m is not None
+            raw_base = m.group(1)
+
+            r_noslash = await client.get(raw_base.rstrip("/"), follow_redirects=False)
+            assert r_noslash.status_code == 307
+            assert r_noslash.headers["location"] == raw_base
+
+            r_raw_s_asset = await client.get(f"{raw_base}s/sub/style.css")
+            assert r_raw_s_asset.status_code == 200
+
+            # BUG-11: API rejects whitespace-only choice label (422).
+            r_bad_choice = await client.post(
+                f"/api/sessions/{sid}/approve",
+                headers=headers,
+                json={"message": "", "annotations": [], "choices": [{"label": "   ", "group": "g", "kind": "radio"}]},
+            )
+            assert r_bad_choice.status_code == 422
+
+        # BUG-13: _is_daemon_healthy(check_code_hash=True) rejects mismatched hash.
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                "spotter.cli._http_json",
+                lambda *_a, **_kw: (200, {"ok": True, "pid": 42, "code_hash": "stale-hash"}),
+            )
+            info = {"host": "127.0.0.1", "port": 9999, "token": "t", "pid": 42}
+            assert _is_daemon_healthy(info, check_code_hash=False) is True
+            assert _is_daemon_healthy(info, check_code_hash=True) is False
+
+    asyncio.run(_run_asgi())

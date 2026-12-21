@@ -46,6 +46,14 @@ class ChoiceItem(BaseModel):
     group: str = ""
     kind: Literal["radio", "checkbox", ""] = ""
 
+    @field_validator("label")
+    @classmethod
+    def _label_must_not_be_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Choice label cannot be empty")
+        return cleaned
+
 
 class SessionSettingsRequest(BaseModel):
     """Per-session security settings updated from the review shell top bar."""

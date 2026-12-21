@@ -769,6 +769,8 @@
       }
 
       const channelToken = typeof boot.channelToken === "string" ? boot.channelToken : "";
+      let iframePort = null;
+      let handshakeAccepted = false;
       let lang = safeStorageGet("spotter_lang") === "ru" ? "ru" : "en";
       let pickerEnabled = false;
       let savedScrollY = 0;
@@ -777,7 +779,9 @@
       let scriptCount = Number(boot.scriptCount || 0);
       let rawChoices = [];
       let dismissedChoiceKeys = new Set();
+      let approvedDismissedKeys = new Set();
       let uncheckedChoices = [];
+      let approvedUncheckedChoices = [];
       let pendingRestoreChoices = null;
       let pendingRestoreUnchecked = null;
       let awaitingChoicesRestore = false;
@@ -805,8 +809,9 @@
         );
       }
 
-      function addUncheckedChoice(choice) {
+      function addUncheckedChoice(choice, targetList) {
         if (!choice || typeof choice !== "object") return;
+        const list = targetList || uncheckedChoices;
         const copy = {
           kind: choice.kind || "",
           inputId: choice.inputId || "",
@@ -815,20 +820,24 @@
           label: choice.label || "",
           value: choice.value || ""
         };
-        if (!uncheckedChoices.some((existing) => choicesMatch(existing, copy))) {
-          uncheckedChoices.push(copy);
+        if (!list.some((existing) => choicesMatch(existing, copy))) {
+          list.push(copy);
         }
+      }
+
+      function removeMatchingFromList(list, choice) {
+        if ((choice.kind || "") === "radio" && choice.group) {
+          return list.filter(
+            (existing) => !((existing.kind || "") === "radio" && existing.group === choice.group)
+          );
+        }
+        return list.filter((existing) => !choicesMatch(existing, choice));
       }
 
       function removeUncheckedChoice(choice) {
         if (!choice || typeof choice !== "object") return;
-        if ((choice.kind || "") === "radio" && choice.group) {
-          uncheckedChoices = uncheckedChoices.filter(
-            (existing) => !((existing.kind || "") === "radio" && existing.group === choice.group)
-          );
-          return;
-        }
-        uncheckedChoices = uncheckedChoices.filter((existing) => !choicesMatch(existing, choice));
+        uncheckedChoices = removeMatchingFromList(uncheckedChoices, choice);
+        approvedUncheckedChoices = removeMatchingFromList(approvedUncheckedChoices, choice);
       }
       let drafts = [];
       let editingId = null;
@@ -868,9 +877,19 @@
         return (I18N[lang] && I18N[lang][key]) || I18N.en[key] || key;
       }
 
+      function resetIframeChannel() {
+        if (iframePort) {
+          try {
+            iframePort.close();
+          } catch (_) {}
+          iframePort = null;
+        }
+        handshakeAccepted = false;
+      }
+
       function postToIframe(msg) {
-        if (iframe.contentWindow) {
-          iframe.contentWindow.postMessage(Object.assign({ _spotterChannel: channelToken }, msg), "*");
+        if (iframePort) {
+          iframePort.postMessage(msg);
         }
       }
 
@@ -1099,7 +1118,9 @@
       }
 
       function getActiveChoices() {
-        return rawChoices.filter((c) => c && c.label && !dismissedChoiceKeys.has(c.key));
+        return rawChoices.filter(
+          (c) => c && c.label && !dismissedChoiceKeys.has(c.key) && !approvedDismissedKeys.has(c.key)
+        );
       }
 
       function renderChoices() {
@@ -1185,13 +1206,15 @@
       function reloadIframe() {
         if (!awaitingChoicesRestore) {
           const active = getActiveChoices();
+          const combinedUnchecked = uncheckedChoices.concat(approvedUncheckedChoices);
           pendingRestoreChoices = active.length > 0 ? active.map((c) => Object.assign({}, c)) : null;
-          pendingRestoreUnchecked = uncheckedChoices.length > 0 ? uncheckedChoices.map((c) => Object.assign({}, c)) : null;
+          pendingRestoreUnchecked = combinedUnchecked.length > 0 ? combinedUnchecked.map((c) => Object.assign({}, c)) : null;
         }
         awaitingChoicesRestore = Boolean(
           (pendingRestoreChoices && pendingRestoreChoices.length > 0) ||
           (pendingRestoreUnchecked && pendingRestoreUnchecked.length > 0)
         );
+        resetIframeChannel();
         iframe.src = rawBasePath + "?t=" + Date.now();
       }
 
@@ -1211,8 +1234,22 @@
         return resp.json();
       }
 
+      function commitActiveEdit() {
+        if (!editingId) return;
+        const ta = draftsList.querySelector(".card-edit-area");
+        const draft = drafts.find((d) => d.id === editingId);
+        if (ta && draft) {
+          const val = ta.value.trim();
+          if (val) {
+            draft.comment = val;
+          }
+        }
+        editingId = null;
+      }
+
       async function handleSend() {
         if (sendBtn.disabled) return;
+        commitActiveEdit();
         const general_message = generalInput.value.trim();
         if (!general_message && drafts.length === 0) {
           showToast(t("errorEmpty"), true);
@@ -1246,6 +1283,7 @@
       }
 
       async function handleApprove() {
+        commitActiveEdit();
         const activeChoices = getActiveChoices();
         sendBtn.disabled = true;
         approveBtn.disabled = true;
@@ -1268,8 +1306,8 @@
           editingId = null;
           generalInput.value = "";
           activeChoices.forEach((c) => {
-            dismissedChoiceKeys.add(c.key);
-            addUncheckedChoice(c);
+            approvedDismissedKeys.add(c.key);
+            addUncheckedChoice(c, approvedUncheckedChoices);
             postToIframe({ type: "spotter:uncheck_choice", choice: Object.assign({}, c) });
           });
           approvedAwaitingReload = true;
@@ -1351,17 +1389,19 @@
         if (isTextEditable(ev.target)) {
           return;
         }
+        if (ev.key === "Escape" && pickerEnabled) {
+          ev.preventDefault();
+          setPicker(false);
+          return;
+        }
         if ((ev.code === "KeyI" || ev.key === "i" || ev.key === "I") && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
           ev.preventDefault();
           setPicker(!pickerEnabled);
         }
       });
 
-      window.addEventListener("message", (event) => {
-        if (event.source !== iframe.contentWindow) return;
-        const msg = event.data;
+      function handleIframeMessage(msg) {
         if (!msg || typeof msg !== "object") return;
-        if (msg._spotterChannel !== channelToken) return;
 
         if (msg.type === "spotter:ready") {
           postToIframe({ type: "spotter:set_lang", lang });
@@ -1378,6 +1418,26 @@
             });
           }
           syncPins();
+        } else if (msg.type === "spotter:open_link" && typeof msg.url === "string") {
+          try {
+            const parsed = new URL(msg.url);
+            if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return;
+            let targetUrl = parsed.href;
+            if (parsed.origin === window.location.origin) {
+              if (parsed.pathname.startsWith(rawBasePath)) {
+                const rel = parsed.pathname.slice(rawBasePath.length);
+                targetUrl = "/raw/" + boot.sessionId + "/" + rel + parsed.search + parsed.hash;
+              } else {
+                return;
+              }
+            }
+            window.open(targetUrl, "_blank", "noopener,noreferrer");
+          } catch (_) {}
+        } else if (msg.type === "spotter:csp_script_blocked") {
+          if (!allowLocalJs && typeof msg.count === "number" && msg.count > scriptCount) {
+            scriptCount = msg.count;
+            renderJsToggle();
+          }
         } else if (msg.type === "spotter:scroll") {
           if (typeof msg.y === "number") {
             savedScrollY = msg.y;
@@ -1421,11 +1481,13 @@
           rawChoices = msg.choices;
           if (msg.changedKey && !msg.uncheckedChoice) {
             dismissedChoiceKeys.delete(msg.changedKey);
+            approvedDismissedKeys.delete(msg.changedKey);
           }
           if (msg.changedGroup) {
             for (const c of rawChoices) {
               if (c && c.group === msg.changedGroup) {
                 dismissedChoiceKeys.delete(c.key);
+                approvedDismissedKeys.delete(c.key);
               }
             }
           }
@@ -1449,6 +1511,24 @@
             setTimeout(() => card.classList.remove("flash"), 1200);
           }
         }
+      }
+
+      window.addEventListener("message", (event) => {
+        if (event.source !== iframe.contentWindow) return;
+        const msg = event.data;
+        if (!msg || typeof msg !== "object") return;
+        if (
+          !handshakeAccepted &&
+          msg.type === "spotter:handshake" &&
+          msg._spotterChannel === channelToken &&
+          event.ports &&
+          event.ports[0]
+        ) {
+          handshakeAccepted = true;
+          iframePort = event.ports[0];
+          iframePort.addEventListener("message", (ev) => handleIframeMessage(ev.data));
+          iframePort.start();
+        }
       });
 
       const es = new EventSource("/events/" + boot.sessionId);
@@ -1459,10 +1539,10 @@
           if (data && typeof data.allow_local_js === "boolean") allowLocalJs = data.allow_local_js;
           renderJsToggle();
         } catch (_) {}
+        approvedDismissedKeys.clear();
+        approvedUncheckedChoices = [];
         if (approvedAwaitingReload) {
           approvedAwaitingReload = false;
-          dismissedChoiceKeys.clear();
-          uncheckedChoices = [];
           rawChoices = [];
           pendingRestoreChoices = null;
           pendingRestoreUnchecked = null;
@@ -1508,6 +1588,7 @@
       };
 
       renderTexts();
+      resetIframeChannel();
       iframe.src = rawBasePath;
     })();
   </script>

@@ -33,6 +33,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 
+from spotter import compute_code_hash
 from spotter.models import (
     AgentMessage,
     ApproveRequest,
@@ -89,14 +90,17 @@ _EVENT_HANDLER_ATTRS: frozenset[str] = frozenset(
         "onbeforeprint",
         "onbeforetoggle",
         "onbeforeunload",
+        "onbeforexrselect",
         "onbegin",
         "onblur",
+        "onbounce",
         "oncancel",
         "oncanplay",
         "oncanplaythrough",
         "onchange",
         "onclick",
         "onclose",
+        "oncommand",
         "oncontentvisibilityautostatechange",
         "oncontextlost",
         "oncontextmenu",
@@ -117,10 +121,13 @@ _EVENT_HANDLER_ATTRS: frozenset[str] = frozenset(
         "onend",
         "onended",
         "onerror",
+        "onfinish",
         "onfocus",
         "onfocusin",
         "onfocusout",
         "onformdata",
+        "onfullscreenchange",
+        "onfullscreenerror",
         "ongotpointercapture",
         "onhashchange",
         "oninput",
@@ -143,6 +150,7 @@ _EVENT_HANDLER_ATTRS: frozenset[str] = frozenset(
         "onmouseout",
         "onmouseover",
         "onmouseup",
+        "onmousewheel",
         "onoffline",
         "ononline",
         "onpagehide",
@@ -157,6 +165,8 @@ _EVENT_HANDLER_ATTRS: frozenset[str] = frozenset(
         "onpointerdown",
         "onpointerenter",
         "onpointerleave",
+        "onpointerlockchange",
+        "onpointerlockerror",
         "onpointermove",
         "onpointerout",
         "onpointerover",
@@ -171,12 +181,18 @@ _EVENT_HANDLER_ATTRS: frozenset[str] = frozenset(
         "onresize",
         "onscroll",
         "onscrollend",
+        "onscrollsnapchange",
+        "onscrollsnapchanging",
+        "onsearch",
         "onsecuritypolicyviolation",
         "onseeked",
         "onseeking",
         "onselect",
+        "onselectionchange",
+        "onselectstart",
         "onslotchange",
         "onstalled",
+        "onstart",
         "onstorage",
         "onsubmit",
         "onsuspend",
@@ -197,6 +213,8 @@ _EVENT_HANDLER_ATTRS: frozenset[str] = frozenset(
         "onwebkitanimationend",
         "onwebkitanimationiteration",
         "onwebkitanimationstart",
+        "onwebkitfullscreenchange",
+        "onwebkitfullscreenerror",
         "onwebkittransitionend",
         "onwheel",
     }
@@ -253,9 +271,10 @@ def _env_float(name: str, default: float) -> float:
     if raw is None or raw.strip() == "":
         return default
     try:
-        return float(raw)
+        val = float(raw)
     except ValueError:
         return default
+    return val if math.isfinite(val) else default
 
 
 def _is_javascript_url(value: str) -> bool:
@@ -421,7 +440,7 @@ class _BodyCloseLocator(HTMLParser):
 
 
 class _HeadOpenLocator(HTMLParser):
-    """Locate the end offset of the first real <head> start tag or first <script>."""
+    """Locate insertion point for inject.js before <head> contents, scripts, or inline handlers."""
 
     CDATA_CONTENT_ELEMENTS = _SAFE_CDATA_ELEMENTS
 
@@ -430,43 +449,83 @@ class _HeadOpenLocator(HTMLParser):
         self._html_text = html_text
         self._line_starts = _compute_line_starts(html_text)
         self._inert_depth = 0
+        self._foreign_depth = 0
+        self._foreign_root_pos: int | None = None
         self.head_insert_pos: int | None = None
         self.first_script_pos: int | None = None
+        self.first_handler_pos: int | None = None
 
-    def handle_starttag(self, tag: str, _attrs: list[tuple[str, str | None]]) -> None:
+    def _tag_span(self) -> tuple[int, int] | None:
+        raw_tag = self.get_starttag_text()
+        if not raw_tag:
+            return None
+        lineno, col = self.getpos()
+        if 1 <= lineno <= len(self._line_starts):
+            start = self._line_starts[lineno - 1] + col
+            end = start + len(raw_tag)
+            if self._html_text[start:end] == raw_tag:
+                return start, end
+        return None
+
+    def _safe_exec_pos(self, start: int) -> int:
+        if self._foreign_depth > 0 and self._foreign_root_pos is not None:
+            return self._foreign_root_pos
+        return start
+
+    def _record_handler_if_any(self, attrs: list[tuple[str, str | None]], start: int) -> None:
+        if self.first_handler_pos is not None:
+            return
+        if any(name.lower() in _EVENT_HANDLER_ATTRS for name, _value in attrs):
+            self.first_handler_pos = self._safe_exec_pos(start)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         lower = tag.lower()
-        if lower in ("template", "noscript", "svg", "math"):
+        if lower in ("template", "noscript"):
             self._inert_depth += 1
             return
         if self._inert_depth > 0:
             return
+        span = self._tag_span()
+        if span is None:
+            if lower in ("svg", "math"):
+                self._foreign_depth += 1
+            return
+        start, end = span
+        self._record_handler_if_any(attrs, start)
+        if lower in ("svg", "math"):
+            if self._foreign_depth == 0:
+                self._foreign_root_pos = start
+            self._foreign_depth += 1
+            return
+        if lower == "script":
+            if self.first_script_pos is None:
+                self.first_script_pos = self._safe_exec_pos(start)
+            return
+        if self._foreign_depth > 0:
+            return
         if lower == "head" and self.head_insert_pos is None:
-            raw_tag = self.get_starttag_text()
-            if not raw_tag:
-                return
-            lineno, col = self.getpos()
-            if 1 <= lineno <= len(self._line_starts):
-                start = self._line_starts[lineno - 1] + col
-                end = start + len(raw_tag)
-                if self._html_text[start:end] == raw_tag:
-                    self.head_insert_pos = end
-        elif lower == "script" and self.first_script_pos is None:
-            raw_tag = self.get_starttag_text()
-            if not raw_tag:
-                return
-            lineno, col = self.getpos()
-            if 1 <= lineno <= len(self._line_starts):
-                start = self._line_starts[lineno - 1] + col
-                end = start + len(raw_tag)
-                if self._html_text[start:end] == raw_tag:
-                    self.first_script_pos = start
+            self.head_insert_pos = end
 
-    def handle_startendtag(self, _tag: str, _attrs: list[tuple[str, str | None]]) -> None:
-        return
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._inert_depth > 0:
+            return
+        span = self._tag_span()
+        if span is None:
+            return
+        start, _end = span
+        self._record_handler_if_any(attrs, start)
+        if tag.lower() == "script" and self.first_script_pos is None:
+            self.first_script_pos = self._safe_exec_pos(start)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag.lower() in ("template", "noscript", "svg", "math") and self._inert_depth > 0:
-            self._inert_depth -= 1
+        lower = tag.lower()
+        if lower in ("template", "noscript"):
+            if self._inert_depth > 0:
+                self._inert_depth -= 1
+        elif lower in ("svg", "math") and self._foreign_depth > 0:
+            self._foreign_depth -= 1
+            if self._foreign_depth == 0:
+                self._foreign_root_pos = None
 
 
 def _build_artifact_csp(port: int, *, allow_local_js: bool, nonce: str | None) -> str:
@@ -570,11 +629,16 @@ def _inject_script_into_html(
         with contextlib.suppress(Exception):
             head_locator.feed(html_text)
             head_locator.close()
-        if head_locator.first_script_pos is not None and (
-            head_locator.head_insert_pos is None
-            or head_locator.first_script_pos < head_locator.head_insert_pos
+        exec_candidates = [
+            pos
+            for pos in (head_locator.first_script_pos, head_locator.first_handler_pos)
+            if pos is not None
+        ]
+        earliest_exec = min(exec_candidates) if exec_candidates else None
+        if earliest_exec is not None and (
+            head_locator.head_insert_pos is None or earliest_exec < head_locator.head_insert_pos
         ):
-            idx = head_locator.first_script_pos
+            idx = earliest_exec
             return f"{html_text[:idx]}{tag}\n{html_text[idx:]}"
         if head_locator.head_insert_pos is not None:
             idx = head_locator.head_insert_pos
@@ -633,6 +697,9 @@ def create_app(
     )
 
     local_shutdown_event = shutdown_event if shutdown_event is not None else asyncio.Event()
+    daemon_code_hash = compute_code_hash()
+    cached_shell_html = (ASSETS_DIR / "shell.html").read_text(encoding="utf-8")
+    cached_inject_js = (ASSETS_DIR / "inject.js").read_text(encoding="utf-8")
     viewer_token = secrets.token_urlsafe(32)
     view_cookie_name = f"{_VIEW_COOKIE_PREFIX}{port}"
     sessions: dict[str, SessionState] = {}
@@ -816,11 +883,11 @@ def create_app(
                     session.last_size = stat_result.st_size
 
     async def idle_shutdown_loop() -> None:
+        if resolved_idle_timeout <= 0:
+            return
         check_interval = min(60.0, max(0.5, resolved_idle_timeout / 4.0))
         while True:
             await asyncio.sleep(check_interval)
-            if resolved_idle_timeout <= 0:
-                continue
             has_viewers = any(len(s.sse_queues) > 0 for s in sessions.values())
             has_pollers = any(s.active_poll_id is not None for s in sessions.values())
             if has_viewers or has_pollers:
@@ -857,12 +924,20 @@ def create_app(
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
-        return {"ok": True, "pid": os.getpid(), "port": port}
+        return {"ok": True, "pid": os.getpid(), "port": port, "code_hash": daemon_code_hash}
 
     @app.post("/api/sessions/open", dependencies=[Depends(verify_api_auth)])
     async def open_session(req: OpenSessionRequest) -> dict[str, Any]:
-        resolved = Path(req.path).expanduser().resolve()
-        if not resolved.exists() or not resolved.is_file():
+        if not req.path.strip() or "\x00" in req.path:
+            raise HTTPException(status_code=400, detail="Invalid file path")
+        try:
+            resolved = Path(req.path).expanduser().resolve()
+            exists_and_file = resolved.exists() and resolved.is_file()
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="Permission denied") from exc
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=403, detail="Invalid file path") from exc
+        if not exists_and_file:
             raise HTTPException(status_code=404, detail=f"File not found: {resolved}")
         if resolved.suffix.lower() not in ALLOWED_HTML_EXTENSIONS:
             raise HTTPException(
@@ -871,7 +946,14 @@ def create_app(
             )
 
         sid = compute_session_id(resolved)
-        stat_result = os.stat(resolved)
+        try:
+            stat_result = os.stat(resolved)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=f"File not found: {resolved}") from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="Permission denied") from exc
+        except OSError as exc:
+            raise HTTPException(status_code=403, detail="Invalid file path") from exc
         session = sessions.get(sid)
         if session is None:
             session = SessionState(
@@ -967,12 +1049,12 @@ def create_app(
 
         require_viewer_auth(request)
         touch_activity()
-        shell_html = (ASSETS_DIR / "shell.html").read_text(encoding="utf-8")
+        shell_html = cached_shell_html
         initial_status = session.agent_status()
         session.last_broadcast_status = initial_status
         bootstrap = {
             "sessionId": session.session_id,
-            "rawBasePath": f"/raw/{session.session_id}/s/{session.raw_secret}/",
+            "rawBasePath": f"/raw-s/{session.session_id}/{session.raw_secret}/",
             "fileName": session.file_path.name,
             "filePath": str(session.file_path),
             "token": viewer_token,
@@ -997,14 +1079,26 @@ def create_app(
         )
 
     def _serve_raw_html(session: SessionState) -> HTMLResponse:
-        if not session.file_path.is_file():
+        try:
+            is_file = session.file_path.is_file()
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="Permission denied") from exc
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail="Artifact file not found on disk") from exc
+        if not is_file:
             raise HTTPException(status_code=404, detail="Artifact file not found on disk")
 
         touch_activity()
-        html_text = session.file_path.read_text(encoding="utf-8", errors="replace")
+        try:
+            html_text = session.file_path.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Artifact file not found on disk") from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="Permission denied") from exc
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail="Artifact file not found on disk") from exc
         html_text = _neutralize_meta_refresh(html_text)
-        inject_js = (ASSETS_DIR / "inject.js").read_text(encoding="utf-8")
-        inject_js = inject_js.replace(
+        inject_js = cached_inject_js.replace(
             '"__SPOTTER_CHANNEL_TOKEN__"',
             json.dumps(session.channel_token),
             1,
@@ -1076,14 +1170,26 @@ def create_app(
         query = f"?{request.url.query}" if request.url.query else ""
         return RedirectResponse(url=f"/raw/{session_id}/{query}", status_code=307)
 
-    @app.get("/raw/{session_id}/s/{raw_secret}/")
+    @app.get("/raw-s/{session_id}/{raw_secret}")
+    async def raw_redirect_secret(
+        session_id: str,
+        raw_secret: str,
+        request: Request,
+    ) -> RedirectResponse:
+        session = get_session_or_404(session_id)
+        if not session.raw_secret or not hmac.compare_digest(raw_secret, session.raw_secret):
+            raise HTTPException(status_code=403, detail="Forbidden")
+        query = f"?{request.url.query}" if request.url.query else ""
+        return RedirectResponse(url=f"/raw-s/{session_id}/{raw_secret}/{query}", status_code=307)
+
+    @app.get("/raw-s/{session_id}/{raw_secret}/")
     async def raw_html_secret(session_id: str, raw_secret: str) -> HTMLResponse:
         session = get_session_or_404(session_id)
         if not session.raw_secret or not hmac.compare_digest(raw_secret, session.raw_secret):
             raise HTTPException(status_code=403, detail="Forbidden")
         return _serve_raw_html(session)
 
-    @app.get("/raw/{session_id}/s/{raw_secret}/{asset_path:path}")
+    @app.get("/raw-s/{session_id}/{raw_secret}/{asset_path:path}")
     async def raw_asset_secret(session_id: str, raw_secret: str, asset_path: str) -> FileResponse:
         session = get_session_or_404(session_id)
         if not session.raw_secret or not hmac.compare_digest(raw_secret, session.raw_secret):

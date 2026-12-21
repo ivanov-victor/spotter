@@ -7,9 +7,11 @@ import contextlib
 import errno
 import fcntl
 import hashlib
+import http.client
 import json
 import math
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -21,6 +23,8 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 from typing import Any
+
+from spotter import compute_code_hash
 
 
 def _spotter_home() -> Path:
@@ -83,13 +87,26 @@ def _http_json(
         return exc.code, err_body
 
 
-def _is_daemon_healthy(info: dict[str, Any], timeout: float = 0.5) -> bool:
-    url = f"http://{info['host']}:{info['port']}/api/health"
+def _is_daemon_healthy(
+    info: dict[str, Any],
+    timeout: float = 0.5,
+    *,
+    check_code_hash: bool = False,
+) -> bool:
+    host = info.get("host")
+    port = info.get("port")
+    if not isinstance(host, str) or host not in ("127.0.0.1", "localhost"):
+        return False
+    if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+        return False
+    url = f"http://{host}:{port}/api/health"
     try:
         status, data = _http_json("GET", url, timeout=timeout)
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError, TypeError):
         return False
-    return status == 200 and data.get("ok") is True and data.get("pid") == info.get("pid")
+    if not (status == 200 and data.get("ok") is True and data.get("pid") == info.get("pid")):
+        return False
+    return not check_code_hash or data.get("code_hash") == compute_code_hash()
 
 
 _DAEMON_LOG_MAX_BYTES = 5 * 1024 * 1024
@@ -117,7 +134,7 @@ def _unlink_daemon_json_locked(home: Path) -> None:
 
 def _ensure_daemon() -> dict[str, Any]:
     existing = _read_daemon_info()
-    if existing is not None and _is_daemon_healthy(existing, timeout=0.5):
+    if existing is not None and _is_daemon_healthy(existing, timeout=0.5, check_code_hash=True):
         return existing
 
     home = _spotter_home()
@@ -132,8 +149,12 @@ def _ensure_daemon() -> dict[str, Any]:
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
         try:
             existing = _read_daemon_info()
-            if existing is not None and _is_daemon_healthy(existing, timeout=0.5):
+            if existing is not None and _is_daemon_healthy(existing, timeout=0.5, check_code_hash=True):
                 return existing
+            if existing is not None:
+                _stop_daemon_from_info(existing, home)
+            elif _daemon_json_path().exists():
+                _unlink_daemon_json_locked(home)
 
             _rotate_log_if_needed(log_path)
             with open(log_path, "ab") as log_handle:
@@ -149,7 +170,11 @@ def _ensure_daemon() -> dict[str, Any]:
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
                 info = _read_daemon_info()
-                if info is not None and info.get("pid") == proc.pid and _is_daemon_healthy(info, timeout=0.5):
+                if (
+                    info is not None
+                    and info.get("pid") == proc.pid
+                    and _is_daemon_healthy(info, timeout=0.5, check_code_hash=True)
+                ):
                     return info
                 if proc.poll() is not None:
                     raise RuntimeError(
@@ -388,14 +413,7 @@ def _is_spotter_daemon_pid(pid: int) -> bool:
         return False
     if proc.returncode != 0:
         return False
-    try:
-        argv = shlex.split(proc.stdout.strip())
-    except ValueError:
-        return False
-    return any(
-        argv[i] == "-m" and argv[i + 1] == "spotter.daemon"
-        for i in range(len(argv) - 1)
-    )
+    return bool(re.search(r"(?:^|\s)-m\s+spotter\.daemon(?:\s|$)", proc.stdout))
 
 
 def _wait_for_exit(pid: int, timeout: float) -> bool:
@@ -405,6 +423,45 @@ def _wait_for_exit(pid: int, timeout: float) -> bool:
             return True
         time.sleep(0.05)
     return not _is_pid_alive(pid)
+
+
+def _stop_daemon_from_info(info: dict[str, Any], home: Path) -> bool:
+    try:
+        pid = int(info["pid"])
+    except (KeyError, TypeError, ValueError):
+        pid = -1
+    if pid <= 0:
+        _unlink_daemon_json_locked(home)
+        return True
+
+    verified_daemon = _is_daemon_healthy(info, timeout=0.5, check_code_hash=False)
+    is_daemon = verified_daemon or (_is_pid_alive(pid) and _is_spotter_daemon_pid(pid))
+
+    if verified_daemon:
+        with contextlib.suppress(urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
+            _http_json(
+                "POST",
+                f"{_base_url(info)}/api/shutdown",
+                token=info["token"],
+                timeout=1.5,
+            )
+        _wait_for_exit(pid, 1.5)
+
+    if is_daemon and _is_pid_alive(pid):
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGTERM)
+        _wait_for_exit(pid, 1.5)
+
+    if is_daemon and _is_pid_alive(pid):
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+        _wait_for_exit(pid, 1.0)
+
+    if is_daemon and _is_pid_alive(pid):
+        return False
+
+    _unlink_daemon_json_locked(home)
+    return True
 
 
 def _cmd_stop(_args: argparse.Namespace) -> int:
@@ -419,45 +476,14 @@ def _cmd_stop(_args: argparse.Namespace) -> int:
         try:
             info = _read_daemon_info()
             if info is None:
+                if _daemon_json_path().exists():
+                    _unlink_daemon_json_locked(home)
                 print("status: stopped")
                 return 0
 
-            try:
-                pid = int(info["pid"])
-            except (TypeError, ValueError):
-                pid = -1
-            if pid <= 0:
-                _unlink_daemon_json_locked(home)
-                print("status: stopped")
-                return 0
-            verified_daemon = _is_daemon_healthy(info, timeout=0.5)
-            is_daemon = verified_daemon or (_is_pid_alive(pid) and _is_spotter_daemon_pid(pid))
-
-            if verified_daemon:
-                with contextlib.suppress(urllib.error.URLError, OSError, ValueError):
-                    _http_json(
-                        "POST",
-                        f"{_base_url(info)}/api/shutdown",
-                        token=info["token"],
-                        timeout=1.5,
-                    )
-                _wait_for_exit(pid, 1.5)
-
-            if is_daemon and _is_pid_alive(pid):
-                with contextlib.suppress(OSError):
-                    os.kill(pid, signal.SIGTERM)
-                _wait_for_exit(pid, 1.5)
-
-            if is_daemon and _is_pid_alive(pid):
-                with contextlib.suppress(OSError):
-                    os.kill(pid, signal.SIGKILL)
-                _wait_for_exit(pid, 1.0)
-
-            if is_daemon and _is_pid_alive(pid):
-                print(f"error: failed to stop Spotter daemon (pid {pid})", file=sys.stderr)
+            if not _stop_daemon_from_info(info, home):
+                print(f"error: failed to stop Spotter daemon (pid {info.get('pid')})", file=sys.stderr)
                 return 1
-
-            _unlink_daemon_json_locked(home)
 
             print("status: stopped")
             return 0
