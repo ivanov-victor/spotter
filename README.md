@@ -4,11 +4,32 @@ Local CLI and browser review shell for HTML artifacts (plans, architecture diagr
 
 ## Installation
 
-Requires **macOS** or **Linux** (POSIX `fcntl` and `ps`).
+Requires **macOS** or **Linux** (POSIX `fcntl` and `ps`), Python 3.11+ and uv.
+
+Install from the GitHub ZIP archive without cloning the repository.
 
 ```bash
-uv tool install -e .
+uv tool install https://github.com/ivanov-victor/spotter/archive/refs/heads/main.zip
 ```
+
+To refresh an existing ZIP installation, run `uv tool upgrade spotter --reinstall`. This requests a fresh install even when the package version stays the same.
+
+## Shared agent skill
+
+The first interactive `spotter open` offers to install the [bundled skill](src/spotter/skills/spotter/SKILL.md) in `~/.agents/skills/spotter/SKILL.md` and keep it updated. Press Enter to decline. Spotter remembers the answer in `~/.spotter/skill.json`. Background runs without a terminal and `--no-browser` skip the question.
+
+To connect the skill before opening a report, run `spotter skill install`. Start a new agent session and use `$spotter` in Codex CLI or `/spotter` in Antigravity CLI.
+
+| Command | Effect |
+| --- | --- |
+| `spotter skill install` | Install the skill or re-enable automatic updates and sync immediately. |
+| `spotter skill update` | Sync an existing installation once, keeping the current automatic update setting. |
+| `spotter skill auto-update off` | Stop automatic updates. Agents can still use the skill and you can update it manually. |
+| `spotter skill auto-update on` | Resume automatic updates on the next `spotter open`. Requires a skill installed by Spotter. |
+
+After a package upgrade or downgrade, the next `spotter open` syncs the skill from the installed package if automatic updates are enabled. Run `spotter skill update` to sync sooner. Skill commands work offline and do not start the review daemon.
+
+Spotter only updates its own unmodified copy. It skips occupied directories, replaced files, links and local edits. A conflict warns on stderr during `open` and returns exit code 1 for manual installation or update. To resolve a conflict, check who owns the directory and move it aside if you want to preserve it before running `spotter skill install` again.
 
 ## CLI Commands
 

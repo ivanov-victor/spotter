@@ -1,6 +1,11 @@
+---
+name: spotter
+description: >-
+  Use `spotter` when the user asks for a visual plan, architecture
+  diagram, comparison table, report, or interactive HTML prototype
+  for collaborative review.
+---
 # Spotter — HTML Artifact Review Workflow
-
-Use `spotter` when the user asks for a visual plan, architecture diagram, comparison table, report, or interactive HTML prototype for collaborative review.
 
 ## Workflow
 
