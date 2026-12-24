@@ -118,16 +118,17 @@ def _publish(
     data: bytes,
 ) -> dict:
     name = f".skill-{secrets.token_hex(8)}"
-    fd = os.open(name, _CREATE, 0o600, dir_fd=directory)
     prepared = {
         "source": _SOURCE,
         "path": str(target),
         "directory": _identity(os.fstat(directory)),
-        "file": _identity(os.fstat(fd)),
         "sha256": hashlib.sha256(data).hexdigest(),
     }
+    fd = None
     try:
-        with os.fdopen(fd, "wb") as stream:
+        fd = os.open(name, _CREATE, 0o600, dir_fd=directory)
+        prepared["file"] = _identity(os.fstat(fd))
+        with os.fdopen(fd, "wb", closefd=False) as stream:
             # Record both possible outcomes before publishing anything.
             pending = {"prepared": prepared, "temporary": name}
             _save_state(path, {**state, "pending": pending})
@@ -149,14 +150,24 @@ def _publish(
         else:
             os.replace(name, _NAME, src_dir_fd=directory, dst_dir_fd=directory)
     finally:
-        _discard_temporary(directory, name, prepared)
+        if fd is not None:
+            try:
+                # Retry a failed identity check only while we still hold the file.
+                if "file" not in prepared:
+                    with contextlib.suppress(OSError):
+                        prepared["file"] = _identity(os.fstat(fd))
+                if "file" in prepared:
+                    _discard_temporary(directory, name, prepared)
+            finally:
+                os.close(fd)
     if _snapshot(directory, target) != prepared:
         raise ValueError(f"Skill changed during installation: {target}")
     return prepared
 
 
-def _sync(path: Path, state: dict, install: bool) -> tuple[str, dict]:
+def _sync(path: Path, state: dict, action: str) -> tuple[str, dict] | None:
     target = Path.home() / ".agents" / "skills" / "spotter" / _NAME
+    install = action == "install"
     previous = state.get("installation")
     pending = state.get("pending", {})
     prepared = pending.get("prepared")
@@ -176,23 +187,33 @@ def _sync(path: Path, state: dict, install: bool) -> tuple[str, dict]:
         try:
             directory = _open_directory(parent, target.parent)
         except FileNotFoundError:
+            # Rollback may have removed the directory but failed to restore skill.json.
+            if action == "open" and previous is None and prepared:
+                return None
             if not install:
                 raise ValueError(
                     f"Missing {target.parent}. Run 'spotter skill install'."
                 )
             # Intent alone never authorizes adopting an existing directory.
-            state = {"enabled": True, "pending": {"path": str(target)}}
-            _save_state(path, state)
+            intent = {"enabled": True, "pending": {"path": str(target)}}
+            _save_state(path, intent)
             os.mkdir(target.parent.name, mode=0o700, dir_fd=parent)
             directory = _open_directory(parent, target.parent)
             stack.callback(os.close, directory)
             try:
-                return "installed", _publish(directory, target, path, state, None, data)
+                return "installed", _publish(
+                    directory, target, path, intent, None, data
+                )
             except BaseException:
                 # Roll back only our own empty directory, never a published file.
                 with contextlib.suppress(OSError):
                     if os.path.samestat(os.fstat(directory), target.parent.lstat()):
                         os.rmdir(target.parent.name, dir_fd=parent)
+                        # Restore settings only after removing our empty directory.
+                        if state:
+                            _save_state(path, state)
+                        else:
+                            path.unlink(missing_ok=True)
                 raise
 
         stack.callback(os.close, directory)
@@ -269,7 +290,10 @@ def manage(home: Path, action: str, *, auto_update: str | None = None) -> str | 
         if state.get("installation"):
             # Older versions recorded ctime, which changes on chmod and xattr edits.
             state["installation"].pop("ctime_ns", None)
-        status, current = _sync(path, state, action == "install")
+        result = _sync(path, state, action)
+        if result is None:
+            return None
+        status, current = result
         updated = {
             "enabled": action == "install" or state["enabled"],
             "installation": current,

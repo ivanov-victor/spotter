@@ -216,7 +216,9 @@ def test_failed_replace_does_not_block_review(profile, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("conflict", [False, True])
-def test_first_publish_is_complete_and_exclusive(profile, monkeypatch, conflict):
+def test_first_publish_is_complete_and_exclusive(
+    profile, monkeypatch, conflict, capsys
+):
     def interrupt(src, dst, **kwargs):
         assert not profile.exists()
         assert profile.with_name(src).read_bytes() == skill._bundled_skill()
@@ -236,10 +238,106 @@ def test_first_publish_is_complete_and_exclusive(profile, monkeypatch, conflict)
     if conflict:
         assert cli.main(["skill", "install"]) == 1
         assert profile.read_bytes() == b"other"
+        assert "pending" in json.loads(Path("state/skill.json").read_text())
     else:
-        assert not profile.exists()
+        assert not profile.parent.exists()
+        assert not Path("state/skill.json").exists()
+        setup_open(monkeypatch)
+        for _ in range(2):
+            assert cli.main(["open", "report.html"]) == 0
+        assert not capsys.readouterr().err
         assert cli.main(["skill", "install"]) == 0
         assert profile.read_bytes() == skill._bundled_skill()
+
+
+@pytest.mark.parametrize("fail_restore", [False, True])
+def test_failed_publish_rolls_back(profile, monkeypatch, capsys, fail_restore):
+    setup_open(monkeypatch)
+    assert cli.main(["skill", "auto-update", "off"]) == 0
+    state = Path("state/skill.json")
+    before = json.loads(state.read_text())
+    save = skill._save_state
+
+    def save_state(path, settings):
+        if fail_restore and settings == before:
+            raise OSError("cannot restore settings")
+        save(path, settings)
+
+    def fail_link(*args, **kwargs):
+        assert "prepared" in json.loads(state.read_text())["pending"]
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(skill, "_save_state", save_state)
+        patch.setattr(os, "link", fail_link)
+        assert cli.main(["skill", "install"]) == 1
+    assert "disk full" in capsys.readouterr().err
+    assert not profile.parent.exists()
+    if fail_restore:
+        assert "prepared" in json.loads(state.read_text())["pending"]
+    else:
+        assert json.loads(state.read_text()) == before
+    for _ in range(2):
+        assert cli.main(["open", "report.html"]) == 0
+    assert not capsys.readouterr().err
+    assert cli.main(["skill", "update"]) == 1
+    assert cli.main(["skill", "install"]) == 0
+    profile.parent.rename("moved")
+    capsys.readouterr()
+    assert cli.main(["open", "report.html"]) == 0
+    assert "Missing" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_early_stat_failure_closes_descriptor(profile, monkeypatch, persistent):
+    real_open, real_stat = os.open, os.fstat
+    staging_fd = None
+    failed = False
+
+    def capture(name, flags, *args, **kwargs):
+        nonlocal staging_fd
+        fd = real_open(name, flags, *args, **kwargs)
+        if flags == skill._CREATE:
+            staging_fd = fd
+        return fd
+
+    def fail_stat(fd):
+        nonlocal failed
+        if fd == staging_fd and (persistent or not failed):
+            failed = True
+            raise OSError("cannot identify temporary file")
+        return real_stat(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", capture)
+        patch.setattr(os, "fstat", fail_stat)
+        with pytest.raises(OSError, match="cannot identify"):
+            skill.manage(Path("state"), "install")
+        with pytest.raises(OSError):
+            real_stat(staging_fd)
+    if persistent:
+        # Without a verified identity we must leave the file alone.
+        assert len(list(profile.parent.glob(".skill-*"))) == 1
+    else:
+        assert not profile.parent.exists()
+        assert cli.main(["skill", "install"]) == 0
+
+
+def test_cleanup_preserves_replaced_temporary(profile, monkeypatch):
+    save = skill._save_state
+
+    def swap_file(path, settings):
+        save(path, settings)
+        if "temporary" in settings["pending"]:
+            tmp = profile.with_name(settings["pending"]["temporary"])
+            tmp.rename("original")
+            tmp.write_bytes(b"other")
+            raise OSError("interrupted")
+
+    monkeypatch.setattr(skill, "_save_state", swap_file)
+    assert cli.main(["skill", "install"]) == 1
+    (replacement,) = profile.parent.glob(".skill-*")
+    assert replacement.read_bytes() == b"other"
 
 
 @pytest.mark.parametrize("first", [True, False])
