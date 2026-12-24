@@ -24,7 +24,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
-from spotter import compute_code_hash
+from spotter import compute_code_hash, skill
 
 
 def _spotter_home() -> Path:
@@ -325,6 +325,13 @@ def _cmd_open(args: argparse.Namespace) -> int:
     url = session_data["url"]
     has_viewers = bool(session_data.get("has_active_viewers"))
 
+    try:
+        status = skill.manage(_spotter_home(), "open")
+        if status and status != "unchanged":
+            print(f"skill: {status}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - Skill sync must not prevent review.
+        print(f"warning: skill sync skipped: {exc}", file=sys.stderr)
+
     if not args.no_browser and (args.force_open or not has_viewers):
         webbrowser.open(url)
 
@@ -499,11 +506,18 @@ def _cmd_stop(_args: argparse.Namespace) -> int:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
+def _cmd_skill(args: argparse.Namespace) -> int:
+    status = skill.manage(_spotter_home(), args.skill_action, auto_update=args.auto_update)
+    print(f"status: {status}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build CLI argument parser."""
     parser = argparse.ArgumentParser(
         prog="spotter",
         description="Local visual review loop for agent-generated HTML artifacts.",
+        epilog="Run 'spotter skill install' to install the shared agent skill for all projects and enable automatic updates.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -531,6 +545,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     stop_p = subparsers.add_parser("stop", help="Stop the background Spotter daemon")
     stop_p.set_defaults(func=_cmd_stop)
+
+    skill_p = subparsers.add_parser("skill", help="Manage the shared spotter agent skill")
+    actions = skill_p.add_subparsers(dest="skill_action", required=True)
+    actions.add_parser("install", help="Install the skill and enable automatic updates")
+    actions.add_parser("update", help="Sync the installed skill once from this Spotter package")
+    auto = actions.add_parser("auto-update", help="Turn automatic skill updates on or off")
+    auto.add_argument("auto_update", choices=("on", "off"), help="Sync on future opens or keep manual updates only")
+    skill_p.set_defaults(func=_cmd_skill, auto_update=None)
 
     return parser
 

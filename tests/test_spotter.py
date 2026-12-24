@@ -53,6 +53,35 @@ def isolated_env(tmp_path: Path):
     _run_cli(["stop"], env, timeout=5.0)
 
 
+def test_cli_inherits_isolated_profile(tmp_path: Path) -> None:
+    assert Path.home() == tmp_path / "home"
+    assert Path(os.environ["SPOTTER_HOME"]) == tmp_path / "state"
+    assert Path.cwd() == tmp_path
+
+    spotter_home = tmp_path / "spotter_home"
+    probe = """
+from pathlib import Path
+from spotter.cli import _spotter_home
+
+print(Path.home())
+print(_spotter_home())
+print(Path.cwd())
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        env=_cli_env(spotter_home),
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.stdout.splitlines() == [
+        str(tmp_path / "home"),
+        str(spotter_home),
+        str(tmp_path),
+    ]
+
+
 def test_cli_stdlib_only_purity() -> None:
     proc = subprocess.run(
         [
