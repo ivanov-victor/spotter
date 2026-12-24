@@ -326,7 +326,7 @@ def _cmd_open(args: argparse.Namespace) -> int:
     has_viewers = bool(session_data.get("has_active_viewers"))
 
     try:
-        status = skill.manage(_spotter_home(), "open", prompt=not args.no_browser)
+        status = skill.manage(_spotter_home(), "open")
         if status and status != "unchanged":
             print(f"skill: {status}", file=sys.stderr)
     except Exception as exc:  # noqa: BLE001 - Skill sync must not prevent review.
@@ -517,6 +517,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="spotter",
         description="Local visual review loop for agent-generated HTML artifacts.",
+        epilog="Run 'spotter skill install' to install the shared agent skill for all projects and enable automatic updates.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 

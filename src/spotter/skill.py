@@ -7,9 +7,9 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import secrets
 import stat
-import sys
 from importlib.resources import files
 from pathlib import Path
 
@@ -50,15 +50,35 @@ def _identity(info: os.stat_result) -> list[int]:
     return [info.st_dev, info.st_ino]
 
 
-def _snapshot(directory: int, target: Path, temporary: str | None = None) -> dict:
-    # Check the opened directory and the name that the agents will actually read.
+def _open_directory(parent: int, path: Path) -> int:
+    try:
+        return os.open(path.name, _DIRECTORY, dir_fd=parent)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        if stat.S_ISLNK(
+            os.stat(path.name, dir_fd=parent, follow_symlinks=False).st_mode
+        ):
+            raise ValueError(f"Cannot write through a symbolic link: {path}") from exc
+        raise
+
+
+def _snapshot(
+    directory: int, target: Path, temporary: str | None = None
+) -> dict | None:
+    # Check both the pinned directory and the name agents will actually read.
     folder = os.fstat(directory)
-    expected = {_NAME} if temporary is None else {_NAME, temporary}
-    if (
-        not os.path.samestat(folder, target.parent.lstat())
-        or set(os.listdir(directory)) != expected
-    ):
+    entries = set(os.listdir(directory))
+    if ".DS_Store" in entries:
+        finder = os.stat(".DS_Store", dir_fd=directory, follow_symlinks=False)
+        if stat.S_ISREG(finder.st_mode) and finder.st_nlink == 1:
+            entries.remove(".DS_Store")
+    if temporary is not None:
+        entries.discard(temporary)
+    if not os.path.samestat(folder, target.parent.lstat()) or entries - {_NAME}:
         raise ValueError(f"Unexpected skill directory or contents: {target.parent}")
+    if not entries:
+        return None
     info = os.stat(_NAME, dir_fd=directory, follow_symlinks=False)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError(f"Expected a regular skill file without links: {target}")
@@ -72,77 +92,152 @@ def _snapshot(directory: int, target: Path, temporary: str | None = None) -> dic
         "path": str(target),
         "directory": _identity(folder),
         "file": _identity(info),
-        "ctime_ns": info.st_ctime_ns,
         "sha256": digest,
     }
 
 
-def _sync(target: Path, previous: dict | None, install: bool) -> tuple[str, dict]:
+def _discard_temporary(directory: int, name: str, prepared: dict) -> None:
+    # A crash can leave the staging name alongside either the old or new file.
+    if not re.fullmatch(r"\.skill-[0-9a-f]{16}", name):
+        raise ValueError("Invalid temporary skill name")
+    try:
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or _identity(info) != prepared["file"]:
+        raise ValueError(f"Temporary skill was replaced: {name}")
+    os.unlink(name, dir_fd=directory)
+
+
+def _publish(
+    directory: int,
+    target: Path,
+    path: Path,
+    state: dict,
+    previous: dict | None,
+    data: bytes,
+) -> dict:
+    name = f".skill-{secrets.token_hex(8)}"
+    fd = os.open(name, _CREATE, 0o600, dir_fd=directory)
+    prepared = {
+        "source": _SOURCE,
+        "path": str(target),
+        "directory": _identity(os.fstat(directory)),
+        "file": _identity(os.fstat(fd)),
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            # Record both possible outcomes before publishing anything.
+            pending = {"prepared": prepared, "temporary": name}
+            _save_state(path, {**state, "pending": pending})
+            stream.write(data)
+        if _snapshot(directory, target, name) != previous:
+            raise ValueError(f"Skill changed during update: {target}")
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if _identity(info) != prepared["file"] or info.st_nlink != 1:
+            raise ValueError(f"Temporary skill changed during update: {target}")
+        if previous is None:
+            # Publish the whole file without replacing a concurrently created name.
+            os.link(
+                name,
+                _NAME,
+                src_dir_fd=directory,
+                dst_dir_fd=directory,
+                follow_symlinks=False,
+            )
+        else:
+            os.replace(name, _NAME, src_dir_fd=directory, dst_dir_fd=directory)
+    finally:
+        _discard_temporary(directory, name, prepared)
+    if _snapshot(directory, target) != prepared:
+        raise ValueError(f"Skill changed during installation: {target}")
+    return prepared
+
+
+def _sync(path: Path, state: dict, install: bool) -> tuple[str, dict]:
+    target = Path.home() / ".agents" / "skills" / "spotter" / _NAME
+    previous = state.get("installation")
+    pending = state.get("pending", {})
+    prepared = pending.get("prepared")
     data = _bundled_skill()
-    digest = hashlib.sha256(data).hexdigest()
     with contextlib.ExitStack() as stack:
-        # Pin each directory while working inside it. Never follow agent-folder links.
         parent = os.open(Path.home(), os.O_RDONLY | os.O_DIRECTORY)
         stack.callback(os.close, parent)
+        folder = Path.home()
         for name in (".agents", "skills"):
+            folder = folder / name
             if install:
                 with contextlib.suppress(FileExistsError):
                     os.mkdir(name, mode=0o700, dir_fd=parent)
-            parent = os.open(name, _DIRECTORY, dir_fd=parent)
+            parent = _open_directory(parent, folder)
             stack.callback(os.close, parent)
 
-        created = False
-        if install:
-            try:
-                os.mkdir("spotter", mode=0o700, dir_fd=parent)
-                created = True
-            except FileExistsError:
-                if previous is None:
-                    raise ValueError(
-                        f"Skill directory already occupied: {target.parent}"
-                    )
-        directory = os.open("spotter", _DIRECTORY, dir_fd=parent)
-        stack.callback(os.close, directory)
-        if not created:
-            if _snapshot(directory, target) != previous:
-                raise ValueError(
-                    f"Skill modified or replaced, leaving it untouched: {target}"
-                )
-            if previous["sha256"] == digest:
-                return "unchanged", previous
-
-        name = _NAME if created else f".skill-{secrets.token_hex(8)}"
-        fd = os.open(name, _CREATE, 0o600, dir_fd=directory)
         try:
-            with os.fdopen(fd, "wb") as stream:
-                written = _identity(os.fstat(fd))
-                stream.write(data)
-            if not created:
-                if _snapshot(directory, target, name) != previous:
-                    raise ValueError(f"Skill changed during update: {target}")
-                os.replace(name, _NAME, src_dir_fd=directory, dst_dir_fd=directory)
-        finally:
-            if not created:
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(name, dir_fd=directory)
+            directory = _open_directory(parent, target.parent)
+        except FileNotFoundError:
+            if not install:
+                raise ValueError(
+                    f"Missing {target.parent}. Run 'spotter skill install'."
+                )
+            # Intent alone never authorizes adopting an existing directory.
+            state = {"enabled": True, "pending": {"path": str(target)}}
+            _save_state(path, state)
+            os.mkdir(target.parent.name, mode=0o700, dir_fd=parent)
+            directory = _open_directory(parent, target.parent)
+            stack.callback(os.close, directory)
+            try:
+                return "installed", _publish(directory, target, path, state, None, data)
+            except BaseException:
+                # Roll back only our own empty directory, never a published file.
+                with contextlib.suppress(OSError):
+                    if os.path.samestat(os.fstat(directory), target.parent.lstat()):
+                        os.rmdir(target.parent.name, dir_fd=parent)
+                raise
+
+        stack.callback(os.close, directory)
+        if prepared:
+            if (
+                prepared["source"] != _SOURCE
+                or prepared["path"] != str(target)
+                or prepared["directory"] != _identity(os.fstat(directory))
+            ):
+                raise ValueError(f"Check the interrupted skill installation: {target}")
+            _discard_temporary(directory, pending["temporary"], prepared)
+        elif not previous:
+            raise ValueError(
+                f"Skill directory already occupied. Check its contents: {target.parent}"
+            )
+
         current = _snapshot(directory, target)
-        if current["file"] != written or current["sha256"] != digest:
-            raise ValueError(f"Skill changed during installation: {target}")
-        return "installed" if created else "updated", current
+        if current and current == prepared:
+            # Replacement succeeded, but the final state write did not.
+            previous = current
+        elif current != previous:
+            raise ValueError(
+                f"Skill modified or replaced. Check before reinstalling: {target}"
+            )
+        if previous is None and not install:
+            raise ValueError(
+                f"Incomplete installation at {target}. Run 'spotter skill install'."
+            )
+        if previous and previous["sha256"] == hashlib.sha256(data).hexdigest():
+            return "unchanged", previous
+        if previous:
+            state = {"enabled": install or state["enabled"], "installation": previous}
+        status = "updated" if previous else "installed"
+        return status, _publish(directory, target, path, state, previous, data)
 
 
-def manage(
-    home: Path, action: str, *, prompt: bool = False, auto_update: str | None = None
-) -> str | None:
-    """Return a status for explicit commands. Only open may ask for consent."""
+def manage(home: Path, action: str, *, auto_update: str | None = None) -> str | None:
+    """Only explicit installation can create a skill. Opening a report never prompts."""
     path = home / "skill.json"
     automatic = action == "open"
-    interactive = prompt and sys.stdin.isatty() and sys.stderr.isatty()
-    if automatic and not interactive and not path.exists():
+    if automatic and not path.exists():
         return None
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (home / "skill.lock").open("a") as lock:
-        # A background open must never wait for a user answering another prompt.
+        # Opening a report must never wait for another skill operation.
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if automatic else 0))
         except BlockingIOError:
@@ -159,37 +254,22 @@ def manage(
             if state.get("enabled") != enabled:
                 _save_state(path, {**state, "enabled": enabled})
             return f"auto-update {auto_update}"
-        if automatic:
-            if not state:
-                if not interactive:
-                    return None
-                print(
-                    "Установить навык spotter в ~/.agents/skills/spotter/ и автоматически "
-                    "обновлять его при открытии отчётов? [y/N] ",
-                    file=sys.stderr,
-                    end="",
-                    flush=True,
-                )
-                answer = sys.stdin.readline()
-                if not answer:
-                    return None
-                if answer.strip().lower() not in {"y", "yes", "д", "да"}:
-                    _save_state(path, {"enabled": False})
-                    return None
-                # Remember the decision even if an occupied directory blocks setup.
-                # Only a completed install can authorize future automatic writes.
-                _save_state(path, {"enabled": True})
-                action = "install"
-            elif not state["enabled"]:
-                return None
 
-        previous = state.get("installation")
-        if automatic and action == "open" and not previous:
+        if automatic and not state.get("enabled"):
             return None
-        if action != "install" and not previous:
-            raise ValueError("No managed skill installed. Run 'spotter skill install'.")
-        target = Path.home() / ".agents" / "skills" / "spotter" / _NAME
-        status, current = _sync(target, previous, action == "install")
+        if not state.get("installation") and not state.get("pending", {}).get(
+            "prepared"
+        ):
+            if automatic:
+                return None
+            if action != "install":
+                raise ValueError(
+                    "No managed skill installed. Run 'spotter skill install'."
+                )
+        if state.get("installation"):
+            # Older versions recorded ctime, which changes on chmod and xattr edits.
+            state["installation"].pop("ctime_ns", None)
+        status, current = _sync(path, state, action == "install")
         updated = {
             "enabled": action == "install" or state["enabled"],
             "installation": current,

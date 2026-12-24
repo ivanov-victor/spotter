@@ -6,19 +6,29 @@ Local CLI and browser review shell for HTML artifacts (plans, architecture diagr
 
 Requires **macOS** or **Linux** (POSIX `fcntl` and `ps`), Python 3.11+ and uv.
 
-Install from the GitHub ZIP archive without cloning the repository.
+### With the shared skill for Codex and Antigravity (recommended)
+
+Install the CLI from the GitHub ZIP and enable automatic skill updates for all projects.
+
+```bash
+uv tool install https://github.com/ivanov-victor/spotter/archive/refs/heads/main.zip && spotter skill install
+```
+
+### CLI only
+
+Install Spotter without adding a skill. You can add it later with `spotter skill install`.
 
 ```bash
 uv tool install https://github.com/ivanov-victor/spotter/archive/refs/heads/main.zip
 ```
 
+### Updating either installation
+
 To refresh an existing ZIP installation, run `uv tool upgrade spotter --reinstall`. This requests a fresh install even when the package version stays the same.
 
 ## Shared agent skill
 
-The first interactive `spotter open` offers to install the [bundled skill](src/spotter/skills/spotter/SKILL.md) in `~/.agents/skills/spotter/SKILL.md` and keep it updated. Press Enter to decline. Spotter remembers the answer in `~/.spotter/skill.json`. Background runs without a terminal and `--no-browser` skip the question.
-
-To connect the skill before opening a report, run `spotter skill install`. Start a new agent session and use `$spotter` in Codex CLI or `/spotter` in Antigravity CLI.
+The [bundled skill](src/spotter/skills/spotter/SKILL.md) lives in `~/.agents/skills/spotter/SKILL.md` after installation. Start a new agent session and use `$spotter` in Codex CLI or `/spotter` in Antigravity CLI. Opening a report never prompts for installation.
 
 | Command | Effect |
 | --- | --- |
@@ -29,7 +39,9 @@ To connect the skill before opening a report, run `spotter skill install`. Start
 
 After a package upgrade or downgrade, the next `spotter open` syncs the skill from the installed package if automatic updates are enabled. Run `spotter skill update` to sync sooner. Skill commands work offline and do not start the review daemon.
 
-Spotter only updates its own unmodified copy. It skips occupied directories, replaced files, links and local edits. A conflict warns on stderr during `open` and returns exit code 1 for manual installation or update. To resolve a conflict, check who owns the directory and move it aside if you want to preserve it before running `spotter skill install` again.
+Spotter records installation and update progress in `~/.spotter/skill.json`. Retry an interrupted installation with `spotter skill install` or an interrupted update with `spotter skill update`. Spotter verifies the file and directory before resuming. It ignores a regular Finder `.DS_Store` file and metadata-only changes.
+
+Spotter only updates its own unmodified copy. It skips occupied directories, replaced files, links and local edits. Symlinks in the skill path, including `~/.agents` and `~/.agents/skills`, are unsupported. A conflict warns on stderr during `open` and returns exit code 1 for manual installation or update. Check who owns the directory and move it aside if you want to preserve it before running `spotter skill install` again.
 
 ## CLI Commands
 
