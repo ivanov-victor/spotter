@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict
@@ -15,9 +17,28 @@ from spotter.models import AgentMessage, PollEvent, SentBatch, SessionState
 class History:
     def __init__(self, home: Path):
         home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        home.chmod(0o700)
         self.path = home / "history.db"
-        if not self.path.exists():
-            self.path.touch(mode=0o600)
+        # Restrict existing files too. Never chmod a link target or a shared inode.
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+            try:
+                fd = os.open(
+                    str(self.path) + suffix,
+                    flags if suffix else flags | os.O_CREAT,
+                    0o600,
+                )
+            except FileNotFoundError:
+                if suffix:
+                    continue
+                raise
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise OSError("Unsafe history file")
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
         with self.connect() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS history (
@@ -33,7 +54,7 @@ class History:
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(sqlite3.connect(self.path, timeout=0.5)) as db, db:
             yield db
 
     def append(self, session: SessionState, item: SentBatch | AgentMessage) -> dict:
@@ -63,10 +84,11 @@ class History:
             )
             return [dict(json.loads(payload), id=row_id) for row_id, payload in rows]
 
-    def restore(self, session: SessionState) -> None:
+    def restore(self, session: SessionState) -> list[PollEvent]:
+        events = []
         for entry in self.entries(session, pending=True):
             # A previous daemon's approval cannot authorize work in this one.
-            session.pending_events.append(
+            events.append(
                 PollEvent(
                     event_type="feedback",
                     history_id=entry["id"],
@@ -76,8 +98,7 @@ class History:
                     ts=entry["ts"],
                 )
             )
-        if session.pending_events:
-            session.event_signal.set()
+        return events
 
     def delivered(self, events: list[PollEvent]) -> None:
         ids = [(event.history_id,) for event in events if event.history_id is not None]
@@ -93,8 +114,7 @@ class History:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             last = db.execute(
-                "SELECT COALESCE(MAX(id), 0) FROM history WHERE path=? AND session_id=?",
-                key,
+                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='history'), 0)"
             ).fetchone()[0]
             db.execute(
                 "DELETE FROM history WHERE path=? AND session_id=? AND pending=0", key

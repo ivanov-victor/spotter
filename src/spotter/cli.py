@@ -379,16 +379,14 @@ def _cmd_poll(args: argparse.Namespace) -> int:
 
 
 def _cmd_history(args: argparse.Namespace) -> int:
-    path = _resolve_existing_file(args.file)
+    path = Path(args.file).expanduser().resolve(strict=False)
     info = _ensure_daemon()
-    url = f"{_base_url(info)}/api/sessions/{_compute_session_id(path)}/history"
-    if args.clear:
-        url += "/clear"
-    method = "POST" if args.clear else "GET"
-    status, data = _http_json(method, url, token=info["token"])
-    if status == 404:
-        _open_session(info, path)
-        status, data = _http_json(method, url, token=info["token"])
+    status, data = _http_json(
+        "POST",
+        f"{_base_url(info)}/api/history",
+        token=info["token"],
+        payload={"path": str(path), "clear": args.clear},
+    )
     if status != 200:
         raise RuntimeError(f"history failed ({status}): {data.get('detail', data)}")
     if args.clear:

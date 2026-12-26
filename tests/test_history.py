@@ -3,7 +3,10 @@
 import json
 import os
 import sqlite3
-from contextlib import contextmanager
+import stat
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -166,8 +169,31 @@ def test_history_cli_and_clear(tmp_path, monkeypatch, capsys):
         assert poll(client, other_url)["general_message"] == "other"
         client.post(url + "/say", json={"message": "new"}).raise_for_status()
         viewer = {"X-Spotter-Token": page["token"]}
-        assert client.post(url + "/history/clear", headers=viewer).json()["through"] > 0
+        first = client.post(url + "/history/clear", headers=viewer).json()["through"]
+        assert first > 0
+        assert (
+            client.post(url + "/history/clear", headers=viewer).json()["through"]
+            == first
+        )
         assert not client.get(url + "/history").json()["entries"]
+        assert (
+            client.post(
+                "/api/history", json={"path": str(other), "clear": True}, headers=viewer
+            ).status_code
+            == 401
+        )
+
+    # No active session, no HTML on the old path. The CLI still manages the old history.
+    moved = other.rename(tmp_path / "moved.html")
+    with server() as client:
+        capsys.readouterr()
+        assert cli.main(["history", str(other)]) == 0
+        assert "other" in capsys.readouterr().out.splitlines()
+        assert client.get(other_url + "/history").status_code == 404
+        assert cli.main(["history", str(other), "--clear"]) == 0
+        assert cli.main(["history", str(other)]) == 0
+        assert "(0 entries)" in capsys.readouterr().out
+        assert not other.exists() and moved.read_text() == "unchanged"
 
 
 def test_failed_delivery_commit_keeps_queue(tmp_path, monkeypatch):
@@ -186,7 +212,9 @@ def test_failed_delivery_commit_keeps_queue(tmp_path, monkeypatch):
             patch.setattr(History, "delivered", fail)
             assert client.get(url + "/poll?timeout=0.01").status_code == 503
             patch.setattr(History, "append", fail)
-            response = client.post(url + "/feedback", json={"general_message": "unsaved"})
+            response = client.post(
+                url + "/feedback", json={"general_message": "unsaved"}
+            )
             assert response.status_code == 503
         assert poll(client, url)["general_message"] == "keep"
 
@@ -201,4 +229,100 @@ def test_restore_history_beyond_old_memory_limit(tmp_path):
     with server() as client:
         url, page = open_page(client, path)
         assert [m["text"] for m in page["agentMessages"]] == [str(i) for i in range(51)]
+        assert poll(client, url)["status"] == "waiting"
+
+
+def test_private_existing_history_files():
+    home = Path(os.environ["SPOTTER_HOME"])
+    history = History(home)
+    home.chmod(0o755)
+    history.path.chmod(0o644)
+    History(home)
+    assert stat.S_IMODE(home.stat().st_mode) == 0o700
+    assert stat.S_IMODE(history.path.stat().st_mode) == 0o600
+    with history.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("UPDATE history SET visible=0")
+        db.execute("INSERT INTO history VALUES (NULL, 'a', 'b', '{}', 0, 1)")
+        journal = home / "history.db-journal"
+        assert journal.stat().st_mode & 0o077 == 0
+
+
+def test_corrupt_database_does_not_prevent_health_or_retry(tmp_path):
+    home = Path(os.environ["SPOTTER_HOME"])
+    home.mkdir()
+    path = home / "history.db"
+    path.write_bytes(b"not a sqlite database")
+    artifact = tmp_path / "test.html"
+    artifact.write_text("hello")
+    with server() as client:
+        assert client.get("/api/health").json()["ok"]
+        assert (
+            client.post("/api/sessions/open", json={"path": str(artifact)}).status_code
+            == 503
+        )
+        assert client.get("/api/health").json()["ok"]
+        assert path.read_bytes() == b"not a sqlite database"
+        path.rename(home / "broken.db")
+        _, page = open_page(client, artifact)
+        assert not page["sentHistory"]
+
+
+def test_locked_writer_does_not_stall_health_or_other_poll(tmp_path, monkeypatch):
+    path = tmp_path / "first.html"
+    other = tmp_path / "second.html"
+    for file in (path, other):
+        file.write_text("hello")
+    started = threading.Event()
+    append = History.append
+
+    def writing(*args):
+        started.set()
+        return append(*args)
+
+    monkeypatch.setattr(History, "append", writing)
+    with server() as client, ThreadPoolExecutor(1) as pool:
+        url, _ = open_page(client, path)
+        other_url, _ = open_page(client, other)
+        db_path = Path(os.environ["SPOTTER_HOME"]) / "history.db"
+        with closing(sqlite3.connect(db_path)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            writer = pool.submit(client.post, url + "/say", json={"message": "locked"})
+            assert started.wait(2)
+            assert client.get("/api/health").json()["ok"]
+            assert poll(client, other_url)["status"] == "waiting"
+            assert not writer.done()
+            assert writer.result(timeout=2).status_code == 503
+        client.post(url + "/say", json={"message": "retry"}).raise_for_status()
+
+
+def test_submit_during_poll_commit_is_not_lost(tmp_path, monkeypatch):
+    path = tmp_path / "plan.html"
+    path.write_text("hello")
+    started, resume = threading.Event(), threading.Event()
+    delivered = History.delivered
+
+    def pause(*args):
+        started.set()
+        assert resume.wait(3)
+        delivered(*args)
+
+    monkeypatch.setattr(History, "delivered", pause)
+    with server() as client, ThreadPoolExecutor(2) as pool:
+        url, _ = open_page(client, path)
+        client.post(
+            url + "/feedback", json={"general_message": "first"}
+        ).raise_for_status()
+        first = pool.submit(poll, client, url)
+        try:
+            assert started.wait(2)
+            second = pool.submit(
+                client.post, url + "/feedback", json={"general_message": "second"}
+            )
+            assert client.get("/api/health").json()["ok"]
+        finally:
+            resume.set()
+        assert first.result()["general_message"] == "first"
+        second.result().raise_for_status()
+        assert poll(client, url)["general_message"] == "second"
         assert poll(client, url)["status"] == "waiting"

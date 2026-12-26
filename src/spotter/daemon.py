@@ -39,6 +39,7 @@ from spotter.models import (
     AgentMessage,
     ApproveRequest,
     FeedbackRequest,
+    HistoryRequest,
     OpenSessionRequest,
     PollEvent,
     SayRequest,
@@ -713,7 +714,22 @@ def create_app(
     viewer_token = secrets.token_urlsafe(32)
     view_cookie_name = f"{_VIEW_COOKIE_PREFIX}{port}"
     sessions: dict[str, SessionState] = {}
-    history = History(get_spotter_home())
+    history_home = get_spotter_home()
+    history: History | None = None
+    history_init = asyncio.Lock()
+
+    async def run_history(operation: Callable[..., Any], *args: Any) -> Any:
+        # Lazy setup keeps health checks available even when SQLite cannot open.
+        nonlocal history
+        if history is None:
+            async with history_init:
+                if history is None:
+                    try:
+                        history = await asyncio.to_thread(History, history_home)
+                    except OSError as exc:
+                        raise sqlite3.OperationalError("Cannot secure history files") from exc
+        return await asyncio.to_thread(operation, history, *args)
+
     launch_keys: dict[str, tuple[str, float]] = {}
     browser_sessions: deque[str] = deque(maxlen=_MAX_BROWSER_SESSIONS)
     last_activity: dict[str, float] = {"ts": time.monotonic()}
@@ -798,13 +814,21 @@ def create_app(
             return 0
         return count_artifact_scripts(text)
 
-    def drain_pending_events(session: SessionState) -> dict[str, Any] | None:
+    async def drain_pending_events(session: SessionState, cancel: asyncio.Event) -> dict[str, Any] | None:
+        if not session.pending_events:
+            session.event_signal.clear()
+            return None
+        async with session.history_lock:
+            if cancel.is_set():
+                return {"status": "superseded", "file": str(session.file_path)}
+            return await drain_locked(session)
+
+    async def drain_locked(session: SessionState) -> dict[str, Any] | None:
         """Drain queued events, merging consecutive feedback batches cleanly."""
         if not session.pending_events:
             session.event_signal.clear()
             return None
 
-        closed_events = [ev for ev in session.pending_events if ev.event_type == "closed"]
         actions = [ev for ev in session.pending_events if ev.event_type != "closed"]
         if actions:
             last = actions[-1]
@@ -843,8 +867,10 @@ def create_app(
             elif any(ev.expired_approval for ev in actions):
                 result["approval_invalidated"] = "daemon_restarted"
             # Build the result before committing. On failure the queue stays retryable.
-            history.delivered(actions)
+            await run_history(History.delivered, actions)
             session.last_feedback_delivered_at = time.time()
+            # A tab can close or reconnect during the commit.
+            closed_events = [ev for ev in session.pending_events if ev.event_type == "closed"]
             session.pending_events.clear()
             session.event_signal.clear()
             if closed_events and result["status"] != "approved":
@@ -853,15 +879,10 @@ def create_app(
                 session.event_signal.set()
             return result
 
-        if closed_events:
-            session.pending_events.clear()
-            session.event_signal.clear()
-            return {
-                "status": "closed",
-                "file": str(session.file_path),
-            }
-
-        return None
+        # Only transient tab-close notifications remain.
+        session.pending_events.clear()
+        session.event_signal.clear()
+        return {"status": "closed", "file": str(session.file_path)}
 
     async def file_watcher_loop() -> None:
         while not local_shutdown_event.is_set():
@@ -996,8 +1017,11 @@ def create_app(
                 raw_secret=secrets.token_urlsafe(24),
                 channel_token=secrets.token_urlsafe(24),
             )
-            history.restore(session)
-            sessions[sid] = session
+            session.pending_events = await run_history(History.restore, session)
+            if session.pending_events:
+                session.event_signal.set()
+            # A concurrent open may already have published the live queue.
+            session = sessions.setdefault(sid, session)
         else:
             changed = (
                 session.last_mtime_ns is not None
@@ -1085,7 +1109,7 @@ def create_app(
         shell_html = cached_shell_html
         initial_status = session.agent_status()
         session.last_broadcast_status = initial_status
-        records = history.entries(session)
+        records = await run_history(History.entries, session)
         bootstrap = {
             "sessionId": session.session_id,
             "rawBasePath": f"/raw-s/{session.session_id}/{session.raw_secret}/",
@@ -1341,15 +1365,50 @@ def create_app(
 
     @app.get("/api/sessions/{session_id}/history", dependencies=[Depends(verify_api_auth)])
     async def read_history(session_id: str) -> dict[str, Any]:
-        session = get_session_or_404(session_id)
-        return {"file": str(session.file_path), "entries": history.entries(session)}
+        return await document_history(get_session_or_404(session_id), clear=False)
 
     @app.post("/api/sessions/{session_id}/history/clear", dependencies=[Depends(verify_viewer_api_auth)])
     async def clear_history(session_id: str) -> dict[str, Any]:
-        session = get_session_or_404(session_id)
-        result = {"through": history.clear(session)}
+        return await document_history(get_session_or_404(session_id), clear=True)
+
+    @app.post("/api/history", dependencies=[Depends(verify_api_auth)])
+    async def history_by_path(req: HistoryRequest) -> dict[str, Any]:
+        path = Path(req.path)
+        if not path.is_absolute() or "\x00" in req.path:
+            raise HTTPException(status_code=400, detail="Expected an absolute history path")
+        sid = compute_session_id(path)
+        # Never register removed documents as viewable sessions.
+        session = sessions.get(sid)
+        if session is None or session.file_path != path:
+            session = SessionState(session_id=sid, file_path=path)
+        return await document_history(session, clear=req.clear)
+
+    async def document_history(session: SessionState, *, clear: bool) -> dict[str, Any]:
+        if not clear:
+            entries = await run_history(History.entries, session)
+            return {"file": str(session.file_path), "entries": entries}
+        async with session.history_lock:
+            result = {"through": await run_history(History.clear, session)}
         _broadcast(session, "history_cleared", result)
         return result
+
+    async def enqueue_batch(
+        session: SessionState, batch: SentBatch, revision: str | None = None
+    ) -> dict[str, Any]:
+        async with session.history_lock:
+            record = await run_history(History.append, session, batch)
+            session.pending_events.append(
+                PollEvent(
+                    event_type=batch.kind,
+                    history_id=record["id"],
+                    revision=revision,
+                    general_message=batch.general_message,
+                    annotations=batch.annotations,
+                    choices=batch.choices,
+                )
+            )
+            session.event_signal.set()
+        return {"ok": True, "batch": record}
 
     @app.post("/api/sessions/{session_id}/feedback", dependencies=[Depends(verify_viewer_api_auth)])
     async def submit_feedback(session_id: str, req: FeedbackRequest) -> dict[str, Any]:
@@ -1364,17 +1423,7 @@ def create_app(
             general_message=general_message,
             annotations=annotations,
         )
-        record = history.append(session, batch)
-        session.pending_events.append(
-            PollEvent(
-                event_type="feedback",
-                history_id=record["id"],
-                general_message=general_message,
-                annotations=annotations,
-            )
-        )
-        session.event_signal.set()
-        return {"ok": True, "batch": record}
+        return await enqueue_batch(session, batch)
 
     @app.post("/api/sessions/{session_id}/approve", dependencies=[Depends(verify_viewer_api_auth)])
     async def approve_session(session_id: str, req: ApproveRequest) -> dict[str, Any]:
@@ -1393,19 +1442,7 @@ def create_app(
             annotations=annotations,
             choices=choices,
         )
-        record = history.append(session, batch)
-        session.pending_events.append(
-            PollEvent(
-                event_type="approved",
-                history_id=record["id"],
-                revision=revision,
-                general_message=message,
-                annotations=annotations,
-                choices=choices,
-            )
-        )
-        session.event_signal.set()
-        return {"ok": True, "batch": record}
+        return await enqueue_batch(session, batch, revision)
 
     @app.get("/api/sessions/{session_id}/poll", dependencies=[Depends(verify_api_auth)])
     async def poll_session(
@@ -1439,7 +1476,7 @@ def create_app(
             if cancel_event.is_set():
                 return {"status": "superseded", "file": str(session.file_path)}
 
-            immediate = drain_pending_events(session)
+            immediate = await drain_pending_events(session, cancel_event)
             if immediate is not None:
                 return immediate
 
@@ -1457,7 +1494,7 @@ def create_app(
                 if cancel_event.is_set():
                     return {"status": "superseded", "file": str(session.file_path)}
 
-                drained = drain_pending_events(session)
+                drained = await drain_pending_events(session, cancel_event)
                 if drained is not None:
                     return drained
 
@@ -1511,7 +1548,8 @@ def create_app(
         if not text:
             raise HTTPException(status_code=400, detail="Message cannot be empty")
         msg = AgentMessage(text=text, ts=time.time())
-        record = history.append(session, msg)
+        async with session.history_lock:
+            record = await run_history(History.append, session, msg)
         _broadcast(session, "agent_message", record)
         return {"ok": True}
 

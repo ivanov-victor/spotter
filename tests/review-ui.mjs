@@ -278,6 +278,10 @@ check(find("card").length === 1 && get("generalInput").value === "unsent questio
 const sendEvent = (name, data) => stream.events[name]({ data: JSON.stringify(data) });
 sendEvent("agent_message", { id: 2, text: "old" });
 sendEvent("agent_message", { id: 3, text: "new" });
+stream.events.history_cleared({ data: "{" });
+sendEvent("history_cleared", null);
+sendEvent("history_cleared", { through: "invalid" });
+check(panel.children.length === 2, "invalid clear event modified the history");
 sendEvent("history_cleared", { through: 2 });
 sendEvent("agent_message", { id: 2, text: "late reply" });
 check(panel.children.length === 1 && panel.children[0].children[1].textContent === "new",

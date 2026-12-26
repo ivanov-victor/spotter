@@ -1683,7 +1683,9 @@
         } catch (_) {}
       });
       es.addEventListener("history_cleared", (ev) => {
-        applyHistoryClear(JSON.parse(ev.data).through);
+        try {
+          applyHistoryClear(JSON.parse(ev.data)?.through);
+        } catch (_) {}
       });
       es.addEventListener("agent_message", (ev) => {
         try {

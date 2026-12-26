@@ -17,6 +17,13 @@ class OpenSessionRequest(BaseModel):
     path: str
 
 
+class HistoryRequest(BaseModel):
+    """CLI history access by path, including files that no longer exist."""
+
+    path: str
+    clear: bool = False
+
+
 class AnnotationItem(BaseModel):
     """Single text or element annotation captured in the browser."""
 
@@ -129,6 +136,7 @@ class SessionState:
     had_viewer: bool = False
     close_timer: asyncio.Task[None] | None = None
     pending_events: list[PollEvent] = field(default_factory=list)
+    history_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     event_signal: asyncio.Event = field(default_factory=asyncio.Event)
     active_poll_id: str | None = None
     poll_cancel_events: dict[str, asyncio.Event] = field(default_factory=dict)
