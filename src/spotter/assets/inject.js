@@ -376,6 +376,8 @@
   }
 
   function highlightSource(msg) {
+    // Crossing the drafts panel must not interrupt a history jump.
+    if (msg.draftHover && historyFrame !== null) return;
     clearSidebarHighlight();
     if (!msg.selector) return;
     const el = msg.original

@@ -1085,10 +1085,10 @@
           card.dataset.id = draft.id;
 
           card.addEventListener("mouseenter", () => {
-            postToIframe({ type: "spotter:highlight", selector: draft.selector, scrollIntoView: false });
+            postToIframe({ type: "spotter:highlight", selector: draft.selector, draftHover: true });
           });
           card.addEventListener("mouseleave", () => {
-            postToIframe({ type: "spotter:highlight", selector: null, scrollIntoView: false });
+            postToIframe({ type: "spotter:highlight", selector: null, draftHover: true });
           });
           card.addEventListener("click", (ev) => {
             if (ev.target.closest("button, textarea")) return;
@@ -1419,7 +1419,7 @@
       }
 
       draftsList.addEventListener("mouseleave", () => {
-        postToIframe({ type: "spotter:highlight", selector: null, scrollIntoView: false });
+        postToIframe({ type: "spotter:highlight", selector: null, draftHover: true });
       });
 
       jsToggleBtn.addEventListener("click", handleToggleJs);
