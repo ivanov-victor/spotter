@@ -32,7 +32,7 @@ let finish, payload;
 function fetch(url, options) {
   payload = JSON.parse(options.body);
   return new Promise(resolve => {
-    finish = (status, batch) => resolve({ status, ok: status === 200, json: () => ({ batch }), text: () => "error" });
+    finish = (status, batch, through) => resolve({ status, ok: status === 200, json: () => ({ batch, through }), text: () => "error" });
   });
 }
 const launch = new Function("window", "document", "EventSource", "fetch", "setTimeout",
@@ -126,7 +126,7 @@ for (const item of sent) emit("add_annotation", { payload: item });
 get("generalInput").value = "Ready?";
 const sending = get("sendBtn").events.click();
 note("next draft");
-const batch = { kind: "feedback", ...payload, ts: 42 };
+const batch = { id: 1, kind: "feedback", ...payload, ts: 42 };
 finish(200, batch);
 await sending;
 const entries = () => get("activityBody").all().filter(el => el.className === "history-entry");
@@ -161,7 +161,8 @@ await again;
 checkHistory();
 check(find("card-comment").length === 1, "failed request cleared draft");
 window.__SPOTTER_BOOTSTRAP__.sentHistory = [batch];
-launch(window, document, Element, fetch, () => {});
+const stream = new Element();
+launch(window, document, function EventSource() { return stream; }, fetch, () => {});
 checkHistory();
 check(panel.scrollTop === panel.scrollHeight, "short card did not scroll to the bottom");
 let jump;
@@ -256,3 +257,29 @@ draftCard.events.mouseenter();
 check(box.style.display === "block", "draft hover stopped working");
 get("draftsList").events.mouseleave();
 check(box.style.display === "none", "leaving drafts did not clear draft hover");
+
+// Clearing history must require confirmation and must never clear editable drafts.
+const clear = get("clearHistory");
+get("generalInput").value = "unsent question";
+window.confirm = () => false;
+const previous = payload;
+await clear.events.click();
+check(payload === previous && entries().length === 3, "cancelled clear changed history");
+window.confirm = () => true;
+const failedClear = clear.events.click();
+finish(503);
+await failedClear;
+check(!clear.disabled && entries().length === 3, "failed clear erased history");
+const clearing = clear.events.click();
+finish(200, null, 1);
+await clearing;
+check(clear.hidden && !entries().length, "cleared history still visible");
+check(find("card").length === 1 && get("generalInput").value === "unsent question", "clear erased drafts");
+const sendEvent = (name, data) => stream.events[name]({ data: JSON.stringify(data) });
+sendEvent("agent_message", { id: 2, text: "old" });
+sendEvent("agent_message", { id: 3, text: "new" });
+sendEvent("history_cleared", { through: 2 });
+sendEvent("agent_message", { id: 2, text: "late reply" });
+check(panel.children.length === 1 && panel.children[0].children[1].textContent === "new",
+  "CLI clear lost a newer reply or restored a stale one");
+check(find("card").length === 1 && get("generalInput").value === "unsent question", "CLI clear erased drafts");

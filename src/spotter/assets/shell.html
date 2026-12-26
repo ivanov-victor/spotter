@@ -243,6 +243,14 @@
       border-bottom: 1px solid var(--border);
     }
 
+    .activity-toolbar { display: flex; align-items: center; }
+    #clearHistory {
+      margin-right: 10px;
+      padding: 4px 7px;
+      color: var(--text-muted);
+      font-size: 11px;
+    }
+    #clearHistory:hover { color: var(--text); }
     .activity-header {
       width: 100%;
       display: flex;
@@ -666,10 +674,13 @@
 
       <aside class="sidebar">
         <div class="panel-section">
-          <button id="activityToggle" class="activity-header" type="button">
-            <span id="activityTitle"></span>
-            <span id="activityCount" class="count-pill">0</span>
-          </button>
+          <div class="activity-toolbar">
+            <button id="activityToggle" class="activity-header" type="button">
+              <span id="activityTitle"></span>
+              <span id="activityCount" class="count-pill">0</span>
+            </button>
+            <button id="clearHistory" type="button" hidden></button>
+          </div>
           <div id="activityBody" class="activity-body collapsed"></div>
         </div>
 
@@ -715,6 +726,8 @@
           working: "Working",
           offline: "Offline",
           activity: "History and replies",
+          clearHistory: "Clear",
+          confirmClear: "Clear the history for this file? This cannot be undone. The HTML, drafts and pending feedback will be kept.",
           drafts: "Draft notes",
           general: "General message",
           showSource: "Show in document",
@@ -757,6 +770,8 @@
           working: "В работе",
           offline: "Офлайн",
           activity: "История и ответы",
+          clearHistory: "Очистить",
+          confirmClear: "Очистить историю этого файла? Отменить удаление нельзя. HTML, черновики и вопросы в очереди сохранятся.",
           drafts: "Черновики заметок",
           general: "Общее сообщение",
           showSource: "Показать в документе",
@@ -886,6 +901,7 @@
       let agentStatus = boot.initialStatus || "offline";
       let agentMessages = Array.isArray(boot.agentMessages) ? boot.agentMessages.slice() : [];
       let sentHistory = Array.isArray(boot.sentHistory) ? boot.sentHistory.slice() : [];
+      let clearedThrough = 0;
 
       const iframe = document.getElementById("artifact");
       const fileNameEl = document.getElementById("fileName");
@@ -896,6 +912,7 @@
       const statusBadge = document.getElementById("statusBadge");
       const statusLabel = document.getElementById("statusLabel");
       const activityToggle = document.getElementById("activityToggle");
+      const clearHistory = document.getElementById("clearHistory");
       const activityTitle = document.getElementById("activityTitle");
       const activityCount = document.getElementById("activityCount");
       const activityBody = document.getElementById("activityBody");
@@ -1007,6 +1024,14 @@
         return entry;
       }
 
+      function applyHistoryClear(through) {
+        if (!Number.isSafeInteger(through) || through <= clearedThrough) return;
+        clearedThrough = through;
+        agentMessages = agentMessages.filter(item => item.id > through);
+        sentHistory = sentHistory.filter(item => item.id > through);
+        renderActivity();
+      }
+
       function renderActivity() {
         const items = [];
         agentMessages.forEach((m) => items.push({ type: "agent", ts: m.ts || 0, text: m.text }));
@@ -1021,6 +1046,8 @@
         items.sort((a, b) => a.ts - b.ts);
 
         activityTitle.textContent = t("activity");
+        clearHistory.textContent = t("clearHistory");
+        clearHistory.hidden = items.length === 0;
         activityCount.textContent = String(items.length);
         activityBody.classList.toggle("collapsed", activityCollapsed);
         activityBody.innerHTML = "";
@@ -1382,7 +1409,7 @@
             approvedAwaitingReload = getActiveChoices().length === 0;
             renderChoices();
           }
-          if (res.batch) {
+          if (res.batch && (!clearedThrough || res.batch.id > clearedThrough)) {
             sentHistory.push(res.batch);
             activityCollapsed = false;
           }
@@ -1431,6 +1458,19 @@
         renderTexts();
         postToIframe({ type: "spotter:set_lang", lang });
       });
+      clearHistory.addEventListener("click", async () => {
+        if (!window.confirm(t("confirmClear") + "\n\n" + boot.filePath)) return;
+        clearHistory.disabled = true;
+        try {
+          const result = await apiPost("history/clear", {});
+          applyHistoryClear(result.through);
+        } catch (err) {
+          showToast(String(err), true);
+        } finally {
+          clearHistory.disabled = false;
+        }
+      });
+
       activityToggle.addEventListener("click", () => {
         activityCollapsed = !activityCollapsed;
         renderActivity();
@@ -1642,10 +1682,13 @@
           }
         } catch (_) {}
       });
+      es.addEventListener("history_cleared", (ev) => {
+        applyHistoryClear(JSON.parse(ev.data).through);
+      });
       es.addEventListener("agent_message", (ev) => {
         try {
           const data = JSON.parse(ev.data);
-          if (data && data.text) {
+          if (data && data.text && (!clearedThrough || data.id > clearedThrough)) {
             agentMessages.push(data);
             activityCollapsed = false;
             renderActivity();

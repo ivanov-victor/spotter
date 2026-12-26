@@ -48,7 +48,17 @@ Spotter only updates its own unmodified copy. It skips occupied directories, rep
 - `spotter open <file.html> [--no-browser] [--force-open]` — ensures the background daemon is running, registers the file session, opens the review shell, and returns immediately.
 - `spotter poll <file.html> [--timeout 75] [--json]` — long-polls for user feedback (`status: waiting | feedback | approved | closed | superseded`). Always exits `0` on normal statuses; pass `--timeout 0` to wait indefinitely.
 - `spotter say <file.html> "<message>"` — posts a short agent status update into the browser sidebar.
+- `spotter history <file.html>` — shows the discussion in chronological order without consuming queued feedback.
+- `spotter history <file.html> --clear` — immediately clears the discussion for that path. The **Clear** button in the history panel asks for confirmation.
 - `spotter stop` — gracefully stops the background daemon and removes `~/.spotter/daemon.json`.
+
+## Review history
+
+Spotter stores sent feedback, quotes, HTML snippets, approval events, choices and agent messages locally in `~/.spotter/history.db` (or `$SPOTTER_HOME/history.db`). The SQLite file contains review text in plain form. Drafts, access tokens and browser connections are excluded. History follows the resolved file path across edits and restarts. Moving or renaming a file starts a separate discussion.
+
+After a restart, `poll` returns only outstanding submissions. An uncollected approval becomes feedback with its comments and a request for fresh approval. Past choices in history never authorize an action. Clearing history preserves the HTML file, drafts in the open tab, pending delivery and other documents. Pending records remain in SQLite until the next successful poll consumes them.
+
+When upgrading from a version with in-memory history, save anything you need before the old daemon stops. Its previous messages cannot be recovered from SQLite.
 
 ## Security Model
 

@@ -13,12 +13,12 @@ import os
 import re
 import secrets
 import socket
+import sqlite3
 import time
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import asdict
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -34,6 +34,7 @@ from fastapi.responses import (
 )
 
 from spotter import compute_code_hash
+from spotter.history import History
 from spotter.models import (
     AgentMessage,
     ApproveRequest,
@@ -712,6 +713,7 @@ def create_app(
     viewer_token = secrets.token_urlsafe(32)
     view_cookie_name = f"{_VIEW_COOKIE_PREFIX}{port}"
     sessions: dict[str, SessionState] = {}
+    history = History(get_spotter_home())
     launch_keys: dict[str, tuple[str, float]] = {}
     browser_sessions: deque[str] = deque(maxlen=_MAX_BROWSER_SESSIONS)
     last_activity: dict[str, float] = {"ts": time.monotonic()}
@@ -802,12 +804,8 @@ def create_app(
             session.event_signal.clear()
             return None
 
-        events = list(session.pending_events)
-        session.pending_events.clear()
-        session.event_signal.clear()
-
-        closed_events = [ev for ev in events if ev.event_type == "closed"]
-        actions = [ev for ev in events if ev.event_type != "closed"]
+        closed_events = [ev for ev in session.pending_events if ev.event_type == "closed"]
+        actions = [ev for ev in session.pending_events if ev.event_type != "closed"]
         if actions:
             last = actions[-1]
             result: dict[str, Any] = {
@@ -820,7 +818,6 @@ def create_app(
                 ),
                 "annotations": [ann for ev in actions for ann in ev.annotations],
             }
-            session.last_feedback_delivered_at = time.time()
             if last.event_type == "approved":
                 revision = _artifact_revision(session.file_path)
                 if revision and last.revision == revision:
@@ -835,21 +832,30 @@ def create_app(
                         revision=revision,
                         choices=_merge_choices(approvals[::-1]),
                     )
-                    return result
-                result.update(
-                    approval_invalidated="artifact_changed",
-                    approved_revision=last.revision,
-                    revision=revision,
-                )
+                else:
+                    result.update(
+                        approval_invalidated="artifact_changed",
+                        approved_revision=last.revision,
+                        revision=revision,
+                    )
             elif any(ev.event_type == "approved" for ev in actions):
                 result["approval_invalidated"] = "later_feedback"
-            if closed_events:
+            elif any(ev.expired_approval for ev in actions):
+                result["approval_invalidated"] = "daemon_restarted"
+            # Build the result before committing. On failure the queue stays retryable.
+            history.delivered(actions)
+            session.last_feedback_delivered_at = time.time()
+            session.pending_events.clear()
+            session.event_signal.clear()
+            if closed_events and result["status"] != "approved":
                 # Preserve tab-close notification for the next poll cycle after feedback is handled.
                 session.pending_events.append(closed_events[-1])
                 session.event_signal.set()
             return result
 
         if closed_events:
+            session.pending_events.clear()
+            session.event_signal.clear()
             return {
                 "status": "closed",
                 "file": str(session.file_path),
@@ -934,6 +940,13 @@ def create_app(
 
     app = FastAPI(title="Spotter Daemon", lifespan=lifespan)
 
+    @app.exception_handler(sqlite3.Error)
+    async def history_error(_request: Request, _exc: sqlite3.Error) -> JSONResponse:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "History database unavailable. Please retry."},
+        )
+
     @app.middleware("http")
     async def validate_host(request: Request, call_next: Callable[[Request], Any]) -> Any:
         host = request.headers.get("host", "").strip().lower()
@@ -983,6 +996,7 @@ def create_app(
                 raw_secret=secrets.token_urlsafe(24),
                 channel_token=secrets.token_urlsafe(24),
             )
+            history.restore(session)
             sessions[sid] = session
         else:
             changed = (
@@ -1071,6 +1085,7 @@ def create_app(
         shell_html = cached_shell_html
         initial_status = session.agent_status()
         session.last_broadcast_status = initial_status
+        records = history.entries(session)
         bootstrap = {
             "sessionId": session.session_id,
             "rawBasePath": f"/raw-s/{session.session_id}/{session.raw_secret}/",
@@ -1081,8 +1096,8 @@ def create_app(
             "initialStatus": initial_status,
             "allowLocalJs": session.allow_local_js,
             "scriptCount": _read_script_count(session),
-            "agentMessages": [asdict(m) for m in session.agent_messages],
-            "sentHistory": [asdict(b) for b in session.sent_history],
+            "agentMessages": [r for r in records if r["kind"] == "agent"],
+            "sentHistory": [r for r in records if r["kind"] != "agent"],
         }
         bootstrap_json = json.dumps(bootstrap, ensure_ascii=False).replace("<", "\\u003c")
         rendered = shell_html.replace("__SPOTTER_BOOTSTRAP_DATA__", bootstrap_json, 1)
@@ -1324,6 +1339,18 @@ def create_app(
         _broadcast(session, "settings", payload)
         return {"ok": True, **payload}
 
+    @app.get("/api/sessions/{session_id}/history", dependencies=[Depends(verify_api_auth)])
+    async def read_history(session_id: str) -> dict[str, Any]:
+        session = get_session_or_404(session_id)
+        return {"file": str(session.file_path), "entries": history.entries(session)}
+
+    @app.post("/api/sessions/{session_id}/history/clear", dependencies=[Depends(verify_viewer_api_auth)])
+    async def clear_history(session_id: str) -> dict[str, Any]:
+        session = get_session_or_404(session_id)
+        result = {"through": history.clear(session)}
+        _broadcast(session, "history_cleared", result)
+        return result
+
     @app.post("/api/sessions/{session_id}/feedback", dependencies=[Depends(verify_viewer_api_auth)])
     async def submit_feedback(session_id: str, req: FeedbackRequest) -> dict[str, Any]:
         session = get_session_or_404(session_id)
@@ -1337,16 +1364,17 @@ def create_app(
             general_message=general_message,
             annotations=annotations,
         )
-        session.sent_history.append(batch)
+        record = history.append(session, batch)
         session.pending_events.append(
             PollEvent(
                 event_type="feedback",
+                history_id=record["id"],
                 general_message=general_message,
                 annotations=annotations,
             )
         )
         session.event_signal.set()
-        return {"ok": True, "batch": asdict(batch)}
+        return {"ok": True, "batch": record}
 
     @app.post("/api/sessions/{session_id}/approve", dependencies=[Depends(verify_viewer_api_auth)])
     async def approve_session(session_id: str, req: ApproveRequest) -> dict[str, Any]:
@@ -1365,10 +1393,11 @@ def create_app(
             annotations=annotations,
             choices=choices,
         )
-        session.sent_history.append(batch)
+        record = history.append(session, batch)
         session.pending_events.append(
             PollEvent(
                 event_type="approved",
+                history_id=record["id"],
                 revision=revision,
                 general_message=message,
                 annotations=annotations,
@@ -1376,7 +1405,7 @@ def create_app(
             )
         )
         session.event_signal.set()
-        return {"ok": True, "batch": asdict(batch)}
+        return {"ok": True, "batch": record}
 
     @app.get("/api/sessions/{session_id}/poll", dependencies=[Depends(verify_api_auth)])
     async def poll_session(
@@ -1482,8 +1511,8 @@ def create_app(
         if not text:
             raise HTTPException(status_code=400, detail="Message cannot be empty")
         msg = AgentMessage(text=text, ts=time.time())
-        session.agent_messages.append(msg)
-        _broadcast(session, "agent_message", {"text": msg.text, "ts": msg.ts})
+        record = history.append(session, msg)
+        _broadcast(session, "agent_message", record)
         return {"ok": True}
 
     @app.post("/api/shutdown", dependencies=[Depends(verify_api_auth)])

@@ -300,6 +300,8 @@ def _format_poll_output(data: dict[str, Any], file_path: Path) -> str:
         lines.append(
             "message: Later feedback revoked approval. Request approval again."
         )
+    elif data.get("approval_invalidated") == "daemon_restarted":
+        lines.append("message: Approval expired on restart. Request approval again.")
     general_message = (data.get("general_message") or "").strip()
     choices = data.get("choices") or []
     annotations = data.get("annotations") or []
@@ -373,6 +375,39 @@ def _cmd_poll(args: argparse.Namespace) -> int:
         print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
         print(_format_poll_output(data, file_path))
+    return 0
+
+
+def _cmd_history(args: argparse.Namespace) -> int:
+    path = _resolve_existing_file(args.file)
+    info = _ensure_daemon()
+    url = f"{_base_url(info)}/api/sessions/{_compute_session_id(path)}/history"
+    if args.clear:
+        url += "/clear"
+    method = "POST" if args.clear else "GET"
+    status, data = _http_json(method, url, token=info["token"])
+    if status == 404:
+        _open_session(info, path)
+        status, data = _http_json(method, url, token=info["token"])
+    if status != 200:
+        raise RuntimeError(f"history failed ({status}): {data.get('detail', data)}")
+    if args.clear:
+        print(f"History cleared for {path}. Pending feedback preserved.")
+        return 0
+    print(f"History: {path} ({len(data['entries'])} entries)")
+    for entry in data["entries"]:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(entry["ts"]))
+        kind = entry["kind"]
+        if kind == "approved":
+            kind = "past approval, not authorization"
+        print(f"\n[{stamp}] {kind}")
+        message = entry.get("text") or entry.get("general_message")
+        if message:
+            print(message)
+        for line in _format_annotations_lines(entry.get("annotations", [])):
+            print(line)
+        for line in _format_choices_lines(entry.get("choices", [])):
+            print(line)
     return 0
 
 
@@ -537,6 +572,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     poll_p.add_argument("--json", action="store_true", help="Output raw JSON response")
     poll_p.set_defaults(func=_cmd_poll)
+
+    history_p = subparsers.add_parser("history", help="Read a document's history without consuming feedback")
+    history_p.add_argument("file", help="Path to the HTML file")
+    history_p.add_argument("--clear", action="store_true", help="Clear this history, keeping pending feedback")
+    history_p.set_defaults(func=_cmd_history)
 
     say_p = subparsers.add_parser("say", help="Send a short status message to the review sidebar")
     say_p.add_argument("file", help="Path to the HTML file")

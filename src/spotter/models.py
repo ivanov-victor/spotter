@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -108,6 +107,8 @@ class PollEvent:
     """Queued event waiting to be delivered to `spotter poll`."""
 
     event_type: Literal["feedback", "approved", "closed"]
+    history_id: int | None = None
+    expired_approval: bool = False
     revision: str | None = None
     general_message: str = ""
     annotations: list[dict] = field(default_factory=list)
@@ -135,8 +136,6 @@ class SessionState:
     last_broadcast_status: str | None = None
     raw_secret: str = ""
     channel_token: str = ""
-    agent_messages: deque[AgentMessage] = field(default_factory=lambda: deque(maxlen=50))
-    sent_history: deque[SentBatch] = field(default_factory=lambda: deque(maxlen=50))
 
     def agent_status(self, now: float | None = None) -> Literal["waiting", "working", "offline"]:
         """Return current agent lifecycle badge state for the UI."""
