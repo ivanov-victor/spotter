@@ -37,6 +37,7 @@
   let pickerEnabled = false;
   let hoveredEl = null;
   let sidebarHighlightEl = null;
+  let historyFrame = null;
   let altHeld = false;
   let pins = [];
   let pendingDraft = null;
@@ -360,6 +361,60 @@
     return normalizeText(text, Infinity).includes(fragment) ? el : null;
   }
 
+  function clearSidebarHighlight() {
+    if (historyFrame !== null) cancelAnimationFrame(historyFrame);
+    historyFrame = null;
+    sidebarHighlightEl = null;
+    sidebarBox.style.display = "none";
+  }
+
+  function visibleRect(el) {
+    const rect = el.getBoundingClientRect();
+    if (!rect.width || !rect.height || getComputedStyle(el).visibility !== "visible") return null;
+    if (el.checkVisibility && !el.checkVisibility({ opacityProperty: true })) return null;
+    return rect;
+  }
+
+  function highlightSource(msg) {
+    clearSidebarHighlight();
+    if (!msg.selector) return;
+    const el = msg.original
+      ? historyTarget(msg.selector, msg.original)
+      : document.querySelector(msg.selector);
+    if (!el) {
+      if (msg.original) postToShell({ type: "spotter:source_unavailable" });
+      return;
+    }
+    if (msg.original) {
+      // Only reveal verified targets. Leave the disclosure closed for its own summary.
+      for (let child = el; child.parentElement; child = child.parentElement) {
+        const parent = child.parentElement;
+        if (parent.localName === "details" && child !== parent.querySelector(":scope > summary")) {
+          parent.open = true;
+        }
+      }
+      if (!visibleRect(el)) {
+        postToShell({ type: "spotter:source_unavailable", hidden: true });
+        return;
+      }
+    }
+    if (msg.scrollIntoView) el.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (!msg.original) {
+      sidebarHighlightEl = el;
+      positionRectBox(sidebarBox, el.getBoundingClientRect());
+      return;
+    }
+    // Follow smooth scrolling and stop immediately if the source disappears.
+    const until = performance.now() + 2000;
+    function draw() {
+      const rect = visibleRect(el);
+      if (!rect || performance.now() >= until) return clearSidebarHighlight();
+      positionRectBox(sidebarBox, rect);
+      historyFrame = requestAnimationFrame(draw);
+    }
+    draw();
+  }
+
   function renderPins() {
     pinsLayer.innerHTML = "";
     for (const pin of pins) {
@@ -400,7 +455,7 @@
   function renderHighlights() {
     if (sidebarHighlightEl && document.documentElement.contains(sidebarHighlightEl)) {
       positionRectBox(sidebarBox, sidebarHighlightEl.getBoundingClientRect());
-    } else {
+    } else if (historyFrame === null) {
       sidebarHighlightEl = null;
       sidebarBox.style.display = "none";
     }
@@ -673,35 +728,10 @@
       }
       emitChoices(null, { restored: true });
     } else if (msg.type === "spotter:highlight") {
-      if (!msg.selector) {
-        sidebarHighlightEl = null;
-        sidebarBox.style.display = "none";
-        return;
-      }
       try {
-        const el = msg.original
-          ? historyTarget(msg.selector, msg.original)
-          : document.querySelector(msg.selector);
-        if (!el) {
-          sidebarHighlightEl = null;
-          sidebarBox.style.display = "none";
-          if (msg.original) postToShell({ type: "spotter:source_unavailable" });
-          return;
-        }
-        sidebarHighlightEl = el;
-        if (msg.scrollIntoView) {
-          el.scrollIntoView({ behavior: "smooth", block: "center" });
-          requestAnimationFrame(() => {
-            if (sidebarHighlightEl === el) {
-              positionRectBox(sidebarBox, el.getBoundingClientRect());
-            }
-          });
-        } else {
-          positionRectBox(sidebarBox, el.getBoundingClientRect());
-        }
+        highlightSource(msg);
       } catch (_) {
-        sidebarHighlightEl = null;
-        sidebarBox.style.display = "none";
+        clearSidebarHighlight();
         if (msg.original) postToShell({ type: "spotter:source_unavailable" });
       }
     }

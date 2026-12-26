@@ -130,18 +130,28 @@ const batch = { kind: "feedback", ...payload, ts: 42 };
 finish(200, batch);
 await sending;
 const entries = () => get("activityBody").all().filter(el => el.className === "history-entry");
-function checkHistory() {
+function checkHistory(labels = ["Note", "Inspect"]) {
   const rows = entries();
   check(rows.length === 3, "missing message or annotations");
   check(rows[0].children.at(-1).textContent === "Ready?", "missing general text");
   sent.forEach((item, i) => {
     const [source, quote, comment] = rows[i + 1].children;
     check(source.textContent.includes(item.heading) &&
-      source.textContent.includes(i ? "Inspect" : "Note"), "missing source");
+      source.textContent.includes(labels[i]), "missing source");
     check(quote.textContent === item.quote && comment.textContent === item.comment, "wrong note");
   });
 }
+checkHistory(["Заметка", "Инспектор"]);
+const panel = get("activityBody");
+const card = { offsetHeight: 400, getBoundingClientRect: () => ({ top: 202 }) };
+Object.assign(panel, {
+  lastElementChild: card, clientHeight: 300, clientTop: 2, scrollHeight: 530, scrollTop: 20,
+  getBoundingClientRect: () => ({ top: 100 })
+});
+get("langBtn").events.click();
 checkHistory();
+check(panel.scrollTop === 120, "bottom padding clipped the tall card");
+card.offsetHeight = 80;
 check(find("card-comment").length === 1, "sent notes remained editable");
 const again = get("sendBtn").events.click();
 check(payload.annotations.length === 1 && payload.annotations[0].comment === "next draft",
@@ -153,6 +163,7 @@ check(find("card-comment").length === 1, "failed request cleared draft");
 window.__SPOTTER_BOOTSTRAP__.sentHistory = [batch];
 launch(window, document, Element, fetch, () => {});
 checkHistory();
+check(panel.scrollTop === panel.scrollHeight, "short card did not scroll to the bottom");
 let jump;
 port.postMessage = msg => { jump = msg; };
 window.events.message({
@@ -176,3 +187,57 @@ source.heading = "Backup";
 check(historyTarget("#flow", sent[1]) === source, "element not found");
 document.querySelectorAll = () => [source, source];
 check(!historyTarget("#flow", sent[1]), "ambiguous selector was accepted");
+
+// Drive the history overlay with a controllable clock, without waiting two seconds.
+let now = 0, frameId = 0, unavailable;
+const frames = new Map();
+const box = { style: {} };
+const highlight = new Function("document", "historyTarget", "sidebarBox", "performance",
+  "requestAnimationFrame", "cancelAnimationFrame", "getComputedStyle", "postToShell",
+  "let historyFrame = null, sidebarHighlightEl = null;" +
+  inject.slice(inject.indexOf("  function positionRectBox"), inject.indexOf("  function hideHover")) +
+  inject.slice(inject.indexOf("  function clearSidebarHighlight"), inject.indexOf("  function renderPins")) +
+  "return highlightSource;")(document, historyTarget, box, { now: () => now },
+    fn => { frames.set(++frameId, fn); return frameId; }, id => frames.delete(id),
+    el => el, msg => { unavailable = msg; });
+function tick(time) {
+  now = time;
+  const callbacks = [...frames.values()];
+  frames.clear();
+  callbacks.forEach(fn => fn());
+}
+const outer = { localName: "details", querySelector: () => null };
+const inner = { ...outer, parentElement: outer };
+let scrolls = 0;
+Object.assign(source, {
+  heading: "Storage", innerText: "Keep for seven days.", parentElement: inner, visibility: "visible",
+  getBoundingClientRect: () => ({ width: outer.open && inner.open ? 100 : 0, height: 20 }),
+  scrollIntoView: () => { scrolls++; }
+});
+document.querySelectorAll = () => [source];
+highlight(jump);
+check(outer.open && inner.open && scrolls === 1 && box.style.display === "block", "nested source hidden");
+tick(1000);
+highlight(jump);
+tick(2000);
+check(frames.size === 1 && box.style.display === "block", "old deadline cleared the new highlight");
+tick(3000);
+check(!frames.size && box.style.display === "none", "history highlight stuck");
+source.visibility = "hidden";
+highlight(jump);
+check(unavailable?.hidden && scrolls === 2 && !frames.size, "hidden source accepted");
+source.visibility = "visible";
+highlight(jump);
+inner.open = false;
+tick(3100);
+check(!frames.size && box.style.display === "none", "closed source still highlighted");
+source.innerText = "Changed";
+highlight(jump);
+check(!inner.open && !unavailable.hidden, "stale target opened a disclosure");
+document.querySelector = () => source;
+inner.open = true;
+highlight({ selector: "#days" });
+tick(6000);
+check(box.style.display === "block", "draft highlight timed out");
+highlight({ selector: null });
+check(box.style.display === "none", "draft highlight stuck");

@@ -719,6 +719,9 @@
           general: "General message",
           showSource: "Show in document",
           sourceUnavailable: "Could not verify the original fragment.",
+          sourceHidden: "The original fragment is hidden.",
+          historyNote: "Note",
+          historyInspect: "Inspect",
           emptyDrafts: "Select text or toggle Inspect [I] (or Alt+Click) to annotate elements.",
           generalPlaceholder: "General feedback for the agent (Cmd/Ctrl+Enter to send)...",
           send: "Send to Agent",
@@ -758,6 +761,9 @@
           general: "Общее сообщение",
           showSource: "Показать в документе",
           sourceUnavailable: "Не удалось подтвердить исходный фрагмент.",
+          sourceHidden: "Исходный фрагмент скрыт.",
+          historyNote: "Заметка",
+          historyInspect: "Инспектор",
           emptyDrafts: "Выделите текст или включите Инспектор [I] (либо Alt+Click), чтобы добавить заметку.",
           generalPlaceholder: "Общий комментарий агенту (Cmd/Ctrl+Enter — отправить)...",
           send: "Отправить агенту",
@@ -971,7 +977,7 @@
         entry.className = "history-entry";
         const source = document.createElement("span");
         source.className = "history-source";
-        const kind = annotation?.kind === "text" ? "Note" : "Inspect";
+        const kind = t(annotation?.kind === "text" ? "historyNote" : "historyInspect");
         source.textContent = annotation
           ? [kind, annotation.heading].filter(Boolean).join(" · ")
           : t("general");
@@ -1050,7 +1056,14 @@
         });
         // Keep the start of a long submission visible.
         const last = activityBody.lastElementChild;
-        if (last) activityBody.scrollTop = activityBody.scrollHeight - Math.max(last.offsetHeight, activityBody.clientHeight);
+        if (last) {
+          if (last.offsetHeight > activityBody.clientHeight) {
+            const top = activityBody.getBoundingClientRect().top + activityBody.clientTop;
+            activityBody.scrollTop += last.getBoundingClientRect().top - top;
+          } else {
+            activityBody.scrollTop = activityBody.scrollHeight;
+          }
+        }
       }
 
       function renderDrafts(focusId) {
@@ -1481,7 +1494,7 @@
           }
           syncPins();
         } else if (msg.type === "spotter:source_unavailable") {
-          showToast(t("sourceUnavailable"), true);
+          showToast(t(msg.hidden ? "sourceHidden" : "sourceUnavailable"), true);
         } else if (msg.type === "spotter:open_link" && typeof msg.url === "string") {
           try {
             const parsed = new URL(msg.url);
