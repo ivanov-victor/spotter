@@ -26,3 +26,6 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/spotter"]
+
+[tool.pytest.ini_options]
+markers = ["ui: browser UI tests powered by Playwright"]

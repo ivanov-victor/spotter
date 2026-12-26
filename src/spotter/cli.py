@@ -24,7 +24,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
-from spotter import compute_code_hash, skill
+from spotter import compute_code_hash, ensure_private_home, skill
 
 
 def _spotter_home() -> Path:
@@ -133,14 +133,10 @@ def _unlink_daemon_json_locked(home: Path) -> None:
 
 
 def _ensure_daemon() -> dict[str, Any]:
+    home = ensure_private_home(_spotter_home())
     existing = _read_daemon_info()
     if existing is not None and _is_daemon_healthy(existing, timeout=0.5, check_code_hash=True):
         return existing
-
-    home = _spotter_home()
-    home.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(home, 0o700)
 
     lock_path = home / "lifecycle.lock"
     log_path = home / "daemon.log"
@@ -390,7 +386,11 @@ def _cmd_history(args: argparse.Namespace) -> int:
     if status != 200:
         raise RuntimeError(f"history failed ({status}): {data.get('detail', data)}")
     if args.clear:
-        print(f"History cleared for {path}. Pending feedback preserved.")
+        cleared_pending = int(data.get("cleared_pending") or 0)
+        if cleared_pending > 0:
+            print(f"History and {cleared_pending} queued submission(s) cleared for {path}.")
+        else:
+            print(f"History cleared for {path}.")
         return 0
     print(f"History: {path} ({len(data['entries'])} entries)")
     for entry in data["entries"]:
@@ -513,10 +513,7 @@ def _stop_daemon_from_info(info: dict[str, Any], home: Path) -> bool:
 
 
 def _cmd_stop(_args: argparse.Namespace) -> int:
-    home = _spotter_home()
-    home.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(home, 0o700)
+    home = ensure_private_home(_spotter_home())
 
     lock_path = home / "lifecycle.lock"
     with open(lock_path, "a+", encoding="utf-8") as lock_file:
@@ -573,7 +570,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     history_p = subparsers.add_parser("history", help="Read a document's history without consuming feedback")
     history_p.add_argument("file", help="Path to the HTML file")
-    history_p.add_argument("--clear", action="store_true", help="Clear this history, keeping pending feedback")
+    history_p.add_argument("--clear", action="store_true", help="Clear this history and any queued pending feedback")
     history_p.set_defaults(func=_cmd_history)
 
     say_p = subparsers.add_parser("say", help="Send a short status message to the review sidebar")

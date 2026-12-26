@@ -33,7 +33,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 
-from spotter import compute_code_hash
+from spotter import compute_code_hash, ensure_private_home
 from spotter.history import History
 from spotter.models import (
     AgentMessage,
@@ -709,6 +709,7 @@ def create_app(
 
     local_shutdown_event = shutdown_event if shutdown_event is not None else asyncio.Event()
     daemon_code_hash = compute_code_hash()
+    daemon_instance_id = uuid.uuid4().hex
     cached_shell_html = (ASSETS_DIR / "shell.html").read_text(encoding="utf-8")
     cached_inject_js = (ASSETS_DIR / "inject.js").read_text(encoding="utf-8")
     viewer_token = secrets.token_urlsafe(32)
@@ -718,7 +719,9 @@ def create_app(
     history: History | None = None
     history_init = asyncio.Lock()
 
-    async def run_history(operation: Callable[..., Any], *args: Any) -> Any:
+    async def run_history(
+        operation: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> Any:
         # Lazy setup keeps health checks available even when SQLite cannot open.
         nonlocal history
         if history is None:
@@ -728,7 +731,7 @@ def create_app(
                         history = await asyncio.to_thread(History, history_home)
                     except OSError as exc:
                         raise sqlite3.OperationalError("Cannot secure history files") from exc
-        return await asyncio.to_thread(operation, history, *args)
+        return await asyncio.to_thread(operation, history, *args, **kwargs)
 
     launch_keys: dict[str, tuple[str, float]] = {}
     browser_sessions: deque[str] = deque(maxlen=_MAX_BROWSER_SESSIONS)
@@ -814,22 +817,61 @@ def create_app(
             return 0
         return count_artifact_scripts(text)
 
-    async def drain_pending_events(session: SessionState, cancel: asyncio.Event) -> dict[str, Any] | None:
-        if not session.pending_events:
-            session.event_signal.clear()
-            return None
+    async def _is_disconnected(
+        request: Request, disconnect_task: asyncio.Task[None] | None
+    ) -> bool:
+        if disconnect_task is not None:
+            return disconnect_task.done()
+        return await request.is_disconnected()
+
+    async def _expire_stale_locked(
+        session: SessionState, current_revision: str
+    ) -> list[int]:
+        if not current_revision:
+            return []
+        stale_ids = await run_history(
+            History.expire_stale, session, current_revision
+        )
+        if stale_ids:
+            _broadcast(session, "history_stale", {"ids": stale_ids})
+        return stale_ids
+
+    async def drain_pending_events(
+        session: SessionState,
+        request: Request,
+        cancel: asyncio.Event,
+        disconnect_task: asyncio.Task[None] | None,
+    ) -> dict[str, Any] | None:
         async with session.history_lock:
+            if local_shutdown_event.is_set():
+                return {"status": "closed", "file": str(session.file_path)}
             if cancel.is_set():
                 return {"status": "superseded", "file": str(session.file_path)}
-            return await drain_locked(session)
+            if await _is_disconnected(request, disconnect_task):
+                return {"status": "disconnected", "file": str(session.file_path)}
+            return await drain_locked(session, request, cancel, disconnect_task)
 
-    async def drain_locked(session: SessionState) -> dict[str, Any] | None:
-        """Drain queued events, merging consecutive feedback batches cleanly."""
-        if not session.pending_events:
-            session.event_signal.clear()
-            return None
+    async def drain_locked(
+        session: SessionState,
+        request: Request,
+        cancel: asyncio.Event,
+        disconnect_task: asyncio.Task[None] | None,
+    ) -> dict[str, Any] | None:
+        """Drain queued events from SQLite, merging consecutive feedback batches cleanly."""
+        current_revision = _artifact_revision(session.file_path)
+        await _expire_stale_locked(session, current_revision)
+        actions = await run_history(
+            History.pending_events, session, daemon_id=daemon_instance_id
+        )
 
-        actions = [ev for ev in session.pending_events if ev.event_type != "closed"]
+        # Re-check liveness after SQLite reads and right before committing delivery.
+        if local_shutdown_event.is_set():
+            return {"status": "closed", "file": str(session.file_path)}
+        if cancel.is_set():
+            return {"status": "superseded", "file": str(session.file_path)}
+        if await _is_disconnected(request, disconnect_task):
+            return {"status": "disconnected", "file": str(session.file_path)}
+
         if actions:
             last = actions[-1]
             result: dict[str, Any] = {
@@ -843,24 +885,23 @@ def create_app(
                 "annotations": [ann for ev in actions for ann in ev.annotations],
             }
             if last.event_type == "approved":
-                revision = _artifact_revision(session.file_path)
-                if revision and last.revision == revision:
+                if current_revision and last.revision == current_revision:
                     # A correction or a version change starts a fresh set of decisions.
                     approvals = []
                     for ev in reversed(actions):
-                        if ev.event_type != "approved" or ev.revision != revision:
+                        if ev.event_type != "approved" or ev.revision != current_revision:
                             break
                         approvals.append(ev)
                     result.update(
                         status="approved",
-                        revision=revision,
+                        revision=current_revision,
                         choices=_merge_choices(approvals[::-1]),
                     )
                 else:
                     result.update(
                         approval_invalidated="artifact_changed",
                         approved_revision=last.revision,
-                        revision=revision,
+                        revision=current_revision,
                     )
             elif any(ev.event_type == "approved" for ev in actions):
                 result["approval_invalidated"] = "later_feedback"
@@ -868,21 +909,27 @@ def create_app(
                 result["approval_invalidated"] = "daemon_restarted"
             # Build the result before committing. On failure the queue stays retryable.
             await run_history(History.delivered, actions)
+            delivered_ids = [
+                ev.history_id for ev in actions if ev.history_id is not None
+            ]
+            if delivered_ids:
+                _broadcast(session, "history_delivered", {"ids": delivered_ids})
             session.last_feedback_delivered_at = time.time()
-            # A tab can close or reconnect during the commit.
-            closed_events = [ev for ev in session.pending_events if ev.event_type == "closed"]
-            session.pending_events.clear()
-            session.event_signal.clear()
-            if closed_events and result["status"] != "approved":
-                # Preserve tab-close notification for the next poll cycle after feedback is handled.
-                session.pending_events.append(closed_events[-1])
+            if result["status"] == "approved":
+                session.pending_close = False
+            if session.pending_close:
                 session.event_signal.set()
+            else:
+                session.event_signal.clear()
             return result
 
-        # Only transient tab-close notifications remain.
-        session.pending_events.clear()
+        if session.pending_close:
+            session.pending_close = False
+            session.event_signal.clear()
+            return {"status": "closed", "file": str(session.file_path)}
+
         session.event_signal.clear()
-        return {"status": "closed", "file": str(session.file_path)}
+        return None
 
     async def file_watcher_loop() -> None:
         while not local_shutdown_event.is_set():
@@ -915,6 +962,11 @@ def create_app(
                         continue
                     session.last_mtime_ns = stat_result.st_mtime_ns
                     session.last_size = stat_result.st_size
+                    current_revision = _artifact_revision(session.file_path)
+                    if current_revision:
+                        with contextlib.suppress(sqlite3.Error):
+                            async with session.history_lock:
+                                await _expire_stale_locked(session, current_revision)
                     _broadcast(
                         session,
                         "reload",
@@ -1017,8 +1069,7 @@ def create_app(
                 raw_secret=secrets.token_urlsafe(24),
                 channel_token=secrets.token_urlsafe(24),
             )
-            session.pending_events = await run_history(History.restore, session)
-            if session.pending_events:
+            if await run_history(History.pending_ids, session):
                 session.event_signal.set()
             # A concurrent open may already have published the live queue.
             session = sessions.setdefault(sid, session)
@@ -1043,11 +1094,12 @@ def create_app(
                 session.close_timer = None
             if not session.sse_queues:
                 session.had_viewer = False
-            session.pending_events = [
-                ev for ev in session.pending_events if ev.event_type != "closed"
-            ]
-            if not session.pending_events:
-                session.event_signal.clear()
+            session.pending_close = False
+            if changed:
+                current_revision = _artifact_revision(session.file_path)
+                if current_revision:
+                    async with session.history_lock:
+                        await _expire_stale_locked(session, current_revision)
             if changed and session.sse_queues:
                 _broadcast(
                     session,
@@ -1109,7 +1161,12 @@ def create_app(
         shell_html = cached_shell_html
         initial_status = session.agent_status()
         session.last_broadcast_status = initial_status
-        records = await run_history(History.entries, session)
+        async with session.history_lock:
+            current_revision = _artifact_revision(session.file_path)
+            if current_revision:
+                await _expire_stale_locked(session, current_revision)
+            records = await run_history(History.entries, session)
+            pending_ids = await run_history(History.pending_ids, session)
         bootstrap = {
             "sessionId": session.session_id,
             "rawBasePath": f"/raw-s/{session.session_id}/{session.raw_secret}/",
@@ -1122,6 +1179,7 @@ def create_app(
             "scriptCount": _read_script_count(session),
             "agentMessages": [r for r in records if r["kind"] == "agent"],
             "sentHistory": [r for r in records if r["kind"] != "agent"],
+            "pendingIds": pending_ids,
         }
         bootstrap_json = json.dumps(bootstrap, ensure_ascii=False).replace("<", "\\u003c")
         rendered = shell_html.replace("__SPOTTER_BOOTSTRAP_DATA__", bootstrap_json, 1)
@@ -1277,7 +1335,7 @@ def create_app(
                 await asyncio.sleep(max(0.0, resolved_close_grace))
                 if len(session.sse_queues) == 0 and session.had_viewer:
                     session.had_viewer = False
-                    session.pending_events.append(PollEvent(event_type="closed"))
+                    session.pending_close = True
                     session.event_signal.set()
             except asyncio.CancelledError:
                 return
@@ -1288,11 +1346,7 @@ def create_app(
             if session.close_timer is not None and not session.close_timer.done():
                 session.close_timer.cancel()
                 session.close_timer = None
-            session.pending_events = [
-                ev for ev in session.pending_events if ev.event_type != "closed"
-            ]
-            if not session.pending_events:
-                session.event_signal.clear()
+            session.pending_close = False
 
             try:
                 initial_status = session.agent_status()
@@ -1388,25 +1442,23 @@ def create_app(
             entries = await run_history(History.entries, session)
             return {"file": str(session.file_path), "entries": entries}
         async with session.history_lock:
-            result = {"through": await run_history(History.clear, session)}
-        _broadcast(session, "history_cleared", result)
-        return result
+            through, cleared_pending = await run_history(History.clear, session)
+            if not session.pending_close:
+                session.event_signal.clear()
+        _broadcast(session, "history_cleared", {"through": through})
+        return {"through": through, "cleared_pending": cleared_pending}
 
-    async def enqueue_batch(
-        session: SessionState, batch: SentBatch, revision: str | None = None
-    ) -> dict[str, Any]:
+    async def enqueue_batch(session: SessionState, batch: SentBatch) -> dict[str, Any]:
         async with session.history_lock:
-            record = await run_history(History.append, session, batch)
-            session.pending_events.append(
-                PollEvent(
-                    event_type=batch.kind,
-                    history_id=record["id"],
-                    revision=revision,
-                    general_message=batch.general_message,
-                    annotations=batch.annotations,
-                    choices=batch.choices,
+            try:
+                record = await run_history(
+                    History.append, session, batch, daemon_id=daemon_instance_id
                 )
-            )
+            except asyncio.CancelledError:
+                # If the worker thread committed SQLite just as this task was cancelled,
+                # wake any waiting poller so it re-checks SQLite immediately.
+                session.event_signal.set()
+                raise
             session.event_signal.set()
         return {"ok": True, "batch": record}
 
@@ -1422,6 +1474,7 @@ def create_app(
             kind="feedback",
             general_message=general_message,
             annotations=annotations,
+            revision=_artifact_revision(session.file_path) or None,
         )
         return await enqueue_batch(session, batch)
 
@@ -1441,8 +1494,9 @@ def create_app(
             general_message=message,
             annotations=annotations,
             choices=choices,
+            revision=revision,
         )
-        return await enqueue_batch(session, batch, revision)
+        return await enqueue_batch(session, batch)
 
     @app.get("/api/sessions/{session_id}/poll", dependencies=[Depends(verify_api_auth)])
     async def poll_session(
@@ -1476,7 +1530,9 @@ def create_app(
             if cancel_event.is_set():
                 return {"status": "superseded", "file": str(session.file_path)}
 
-            immediate = await drain_pending_events(session, cancel_event)
+            immediate = await drain_pending_events(
+                session, request, cancel_event, disconnect_task
+            )
             if immediate is not None:
                 return immediate
 
@@ -1494,7 +1550,9 @@ def create_app(
                 if cancel_event.is_set():
                     return {"status": "superseded", "file": str(session.file_path)}
 
-                drained = await drain_pending_events(session, cancel_event)
+                drained = await drain_pending_events(
+                    session, request, cancel_event, disconnect_task
+                )
                 if drained is not None:
                     return drained
 
@@ -1591,9 +1649,7 @@ def _write_daemon_json_atomic(path: Path, payload: dict[str, Any]) -> None:
 def run_daemon() -> None:
     """Start the background uvicorn daemon and publish ~/.spotter/daemon.json."""
     spotter_home = get_spotter_home()
-    spotter_home.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(spotter_home, 0o700)
+    ensure_private_home(spotter_home)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

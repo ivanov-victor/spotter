@@ -106,6 +106,8 @@ class SentBatch:
     general_message: str
     annotations: list[dict]
     choices: list[dict] = field(default_factory=list)
+    revision: str | None = None
+    stale: bool = False
     ts: float = field(default_factory=time.time)
 
 
@@ -135,7 +137,7 @@ class SessionState:
     sse_queues: set[asyncio.Queue[tuple[str, dict]]] = field(default_factory=set)
     had_viewer: bool = False
     close_timer: asyncio.Task[None] | None = None
-    pending_events: list[PollEvent] = field(default_factory=list)
+    pending_close: bool = False
     history_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     event_signal: asyncio.Event = field(default_factory=asyncio.Event)
     active_poll_id: str | None = None

@@ -37,11 +37,7 @@ The [bundled skill](src/spotter/skills/spotter/SKILL.md) lives in `~/.agents/ski
 | `spotter skill auto-update off` | Stop automatic updates. Agents can still use the skill and you can update it manually. |
 | `spotter skill auto-update on` | Resume automatic updates on the next `spotter open`. Requires a skill installed by Spotter. |
 
-After a package upgrade or downgrade, the next `spotter open` syncs the skill from the installed package if automatic updates are enabled. Run `spotter skill update` to sync sooner. Skill commands work offline and do not start the review daemon.
-
-Spotter records installation and update progress in `~/.spotter/skill.json`. Retry an interrupted installation with `spotter skill install` or an interrupted update with `spotter skill update`. Spotter verifies the file and directory before resuming. It ignores a regular Finder `.DS_Store` file and metadata-only changes.
-
-Spotter only updates its own unmodified copy. It skips occupied directories, replaced files, links and local edits. Symlinks in the skill path, including `~/.agents` and `~/.agents/skills`, are unsupported. A conflict warns on stderr during `open` and returns exit code 1 for manual installation or update. Check who owns the directory and move it aside if you want to preserve it before running `spotter skill install` again.
+When auto-update is enabled, the next `spotter open` after a package upgrade syncs the skill automatically (skill commands work offline and do not start the daemon). Spotter only modifies its own unmodified copy: it skips local edits, occupied paths, and symlinks (`~/.agents` / `~/.agents/skills`), warning on `open` or exiting non-zero on manual `skill` commands.
 
 ## CLI Commands
 
@@ -49,18 +45,15 @@ Spotter only updates its own unmodified copy. It skips occupied directories, rep
 - `spotter poll <file.html> [--timeout 75] [--json]` — long-polls for user feedback (`status: waiting | feedback | approved | closed | superseded`). Always exits `0` on normal statuses; pass `--timeout 0` to wait indefinitely.
 - `spotter say <file.html> "<message>"` — posts a short agent status update into the browser sidebar.
 - `spotter history <file.html>` — shows the discussion in chronological order without consuming queued feedback. Use the original path to read or clear history after moving or deleting the HTML file.
-- `spotter history <file.html> --clear` — immediately clears the discussion for that path. The **Clear** button in the history panel asks for confirmation.
+- `spotter history <file.html> --clear` — immediately clears the discussion and any queued pending feedback for that path. The **Clear** button in the history panel asks for confirmation (showing the queued count if any).
 - `spotter stop` — gracefully stops the background daemon and removes `~/.spotter/daemon.json`.
 
 ## Review history
 
-Spotter stores sent feedback, quotes, HTML snippets, approval events, choices and agent messages locally in `~/.spotter/history.db` (or `$SPOTTER_HOME/history.db`). The SQLite file contains review text in plain form. Drafts, access tokens and browser connections are excluded. History follows the resolved file path across edits and restarts. Moving or renaming a file starts a separate discussion.
-
-After a restart, `poll` returns only outstanding submissions. An uncollected approval becomes feedback with its comments and a request for fresh approval. Past choices in history never authorize an action. Clearing history preserves the HTML file, drafts in the open tab, pending delivery and other documents. Pending records remain in SQLite until the next successful poll consumes them, even if you delete the HTML file.
-
-Use a dedicated private directory for `SPOTTER_HOME`. Spotter sets its permissions to `0700` and restricts the database and existing SQLite sidecar files to `0600`. If the database stays locked for half a second, the operation can return HTTP 503. Retry it once the lock is released.
-
-When upgrading from a version with in-memory history, save anything you need before the old daemon stops. Its previous messages cannot be recovered from SQLite.
+- Sent feedback, approvals, and agent messages are stored locally in `~/.spotter/history.db` (or `$SPOTTER_HOME/history.db`), keyed by resolved file path. Drafts and tokens are never stored.
+- Each queued submission is bound to the file's SHA-256 hash: if the HTML changes or is replaced before `poll`, the old submission is never delivered automatically and is marked stale in the sidebar with a **Send again** button. Uncollected approvals expire on daemon restart and downgrade to feedback without choices.
+- Clearing history (`spotter history <file.html> --clear` or the sidebar **Clear** button) removes both visible history and queued pending items for that path while keeping the HTML file and open drafts.
+- `SPOTTER_HOME` must be a dedicated private directory owned by your user (symlinks are rejected; permissions are locked to `0700` / `0600`).
 
 ## Security Model
 
@@ -76,5 +69,6 @@ When upgrading from a version with in-memory history, save anything you need bef
 
 ```bash
 uv sync
+uv run playwright install --only-shell chromium
 uv run pytest -v
 ```

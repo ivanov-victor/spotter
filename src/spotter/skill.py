@@ -13,6 +13,8 @@ import stat
 from importlib.resources import files
 from pathlib import Path
 
+from spotter import ensure_private_home
+
 _SOURCE = "ivanov-victor/spotter"
 _NAME = "SKILL.md"
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -256,7 +258,7 @@ def manage(home: Path, action: str, *, auto_update: str | None = None) -> str | 
     automatic = action == "open"
     if automatic and not path.exists():
         return None
-    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_private_home(home)
     with (home / "skill.lock").open("a") as lock:
         # Opening a report must never wait for another skill operation.
         try:

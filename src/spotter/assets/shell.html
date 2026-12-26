@@ -310,6 +310,35 @@
       border-left: 3px solid var(--green);
     }
 
+    .feed-item.stale {
+      border-left: 3px solid var(--amber, #d97706);
+      opacity: 0.92;
+    }
+
+    .feed-stale {
+      margin-top: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--amber, #d97706);
+    }
+
+    .resend-btn {
+      padding: 2px 7px;
+      font-size: 11px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    .resend-btn:hover {
+      border-color: var(--accent);
+    }
+
     .history-entry {
       display: block;
       width: 100%;
@@ -727,7 +756,10 @@
           offline: "Offline",
           activity: "History and replies",
           clearHistory: "Clear",
-          confirmClear: "Clear the history for this file? This cannot be undone. The HTML, drafts and pending feedback will be kept.",
+          confirmClear: "Clear the history for this file? This cannot be undone. The HTML and drafts will be kept.",
+          confirmClearPending: "Clear the history for this file and cancel {n} queued submission(s)? This cannot be undone. The HTML and drafts will be kept.",
+          staleBadge: "Stale · file changed",
+          resendBtn: "Send again",
           drafts: "Draft notes",
           general: "General message",
           showSource: "Show in document",
@@ -771,7 +803,10 @@
           offline: "Офлайн",
           activity: "История и ответы",
           clearHistory: "Очистить",
-          confirmClear: "Очистить историю этого файла? Отменить удаление нельзя. HTML, черновики и вопросы в очереди сохранятся.",
+          confirmClear: "Очистить историю этого файла? Отменить удаление нельзя. HTML и черновики сохранятся.",
+          confirmClearPending: "Очистить историю этого файла и отменить необработанные вопросы в очереди ({n})? Отменить удаление нельзя. HTML и черновики сохранятся.",
+          staleBadge: "Устарело · файл изменился",
+          resendBtn: "Отправить снова",
           drafts: "Черновики заметок",
           general: "Общее сообщение",
           showSource: "Показать в документе",
@@ -901,6 +936,7 @@
       let agentStatus = boot.initialStatus || "offline";
       let agentMessages = Array.isArray(boot.agentMessages) ? boot.agentMessages.slice() : [];
       let sentHistory = Array.isArray(boot.sentHistory) ? boot.sentHistory.slice() : [];
+      let pendingIds = new Set(Array.isArray(boot.pendingIds) ? boot.pendingIds : []);
       let clearedThrough = 0;
 
       const iframe = document.getElementById("artifact");
@@ -1029,6 +1065,9 @@
         clearedThrough = through;
         agentMessages = agentMessages.filter(item => item.id > through);
         sentHistory = sentHistory.filter(item => item.id > through);
+        for (const id of Array.from(pendingIds)) {
+          if (id <= through) pendingIds.delete(id);
+        }
         renderActivity();
       }
 
@@ -1037,6 +1076,8 @@
         agentMessages.forEach((m) => items.push({ type: "agent", ts: m.ts || 0, text: m.text }));
         sentHistory.forEach((b) => items.push({
           type: "sent",
+          id: b.id,
+          stale: Boolean(b.stale),
           ts: b.ts || 0,
           kind: b.kind,
           general_message: b.general_message,
@@ -1054,7 +1095,7 @@
 
         items.forEach((item) => {
           const el = document.createElement("div");
-          el.className = "feed-item " + item.type;
+          el.className = "feed-item " + item.type + (item.stale ? " stale" : "");
 
           const meta = document.createElement("div");
           meta.className = "feed-meta";
@@ -1076,6 +1117,40 @@
             if (item.general_message) body.appendChild(historyEntry(item.general_message));
             for (const annotation of item.annotations) {
               body.appendChild(historyEntry(annotation.comment, annotation));
+            }
+            if (item.stale) {
+              const staleRow = document.createElement("div");
+              staleRow.className = "feed-stale";
+              const staleLabel = document.createElement("span");
+              staleLabel.textContent = t("staleBadge");
+              staleRow.appendChild(staleLabel);
+              if (item.general_message || (item.annotations && item.annotations.length > 0)) {
+                const resendBtn = document.createElement("button");
+                resendBtn.type = "button";
+                resendBtn.className = "resend-btn";
+                resendBtn.textContent = t("resendBtn");
+                resendBtn.addEventListener("click", async () => {
+                  resendBtn.disabled = true;
+                  try {
+                    const res = await apiPost("feedback", {
+                      general_message: item.general_message || "",
+                      annotations: item.annotations || []
+                    });
+                    if (res.batch && (!clearedThrough || res.batch.id > clearedThrough)) {
+                      sentHistory.push(res.batch);
+                      if (res.batch.id !== undefined) pendingIds.add(res.batch.id);
+                      activityCollapsed = false;
+                    }
+                    renderActivity();
+                    showToast(t("sentToast"), false);
+                  } catch (err) {
+                    showToast(String(err), true);
+                    resendBtn.disabled = false;
+                  }
+                });
+                staleRow.appendChild(resendBtn);
+              }
+              body.appendChild(staleRow);
             }
           }
           el.append(meta, body);
@@ -1411,6 +1486,7 @@
           }
           if (res.batch && (!clearedThrough || res.batch.id > clearedThrough)) {
             sentHistory.push(res.batch);
+            if (res.batch.id !== undefined) pendingIds.add(res.batch.id);
             activityCollapsed = false;
           }
           renderDrafts();
@@ -1459,7 +1535,11 @@
         postToIframe({ type: "spotter:set_lang", lang });
       });
       clearHistory.addEventListener("click", async () => {
-        if (!window.confirm(t("confirmClear") + "\n\n" + boot.filePath)) return;
+        const queued = pendingIds.size;
+        const prompt = queued > 0
+          ? t("confirmClearPending").replace("{n}", String(queued))
+          : t("confirmClear");
+        if (!window.confirm(prompt + "\n\n" + boot.filePath)) return;
         clearHistory.disabled = true;
         try {
           const result = await apiPost("history/clear", {});
@@ -1685,6 +1765,30 @@
       es.addEventListener("history_cleared", (ev) => {
         try {
           applyHistoryClear(JSON.parse(ev.data)?.through);
+        } catch (_) {}
+      });
+      es.addEventListener("history_delivered", (ev) => {
+        try {
+          const ids = JSON.parse(ev.data)?.ids;
+          if (Array.isArray(ids)) {
+            for (const id of ids) pendingIds.delete(id);
+          }
+        } catch (_) {}
+      });
+      es.addEventListener("history_stale", (ev) => {
+        try {
+          const ids = JSON.parse(ev.data)?.ids;
+          if (!Array.isArray(ids) || ids.length === 0) return;
+          const staleSet = new Set(ids);
+          let changed = false;
+          for (const id of staleSet) pendingIds.delete(id);
+          for (const item of sentHistory) {
+            if (staleSet.has(item.id) && !item.stale) {
+              item.stale = true;
+              changed = true;
+            }
+          }
+          if (changed) renderActivity();
         } catch (_) {}
       });
       es.addEventListener("agent_message", (ev) => {

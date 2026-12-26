@@ -1,5 +1,7 @@
 """Exercise real SQLite commits across independent daemon lifetimes."""
 
+import asyncio
+import hashlib
 import json
 import os
 import sqlite3
@@ -9,11 +11,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
-from spotter import cli
+from spotter import cli, ensure_private_home, skill
 from spotter.daemon import create_app
 from spotter.history import History
+from spotter.models import SentBatch, SessionState
 
 
 @contextmanager
@@ -69,7 +73,6 @@ def test_history_and_queue_restart(tmp_path):
     assert db.exists()
     for key in ("token", "channelToken", "rawBasePath"):
         assert first[key].encode() not in db.read_bytes()
-    path.write_text("<p>Changed</p>")
     with server() as client:
         url, page = open_page(client, path)
         assert [b["general_message"] for b in page["sentHistory"]] == ["one", "two"]
@@ -82,6 +85,7 @@ def test_history_and_queue_restart(tmp_path):
         assert result["general_message"] == "two"
         assert result["annotations"] == page["sentHistory"][1]["annotations"]
         assert result["annotations"][1]["html_snippet"] == notes[1]["html_snippet"]
+    path.write_text("<p>Changed</p>")
     with server() as client:
         url, page = open_page(client, path)
         assert len(page["sentHistory"]) == 2
@@ -157,13 +161,20 @@ def test_history_cli_and_clear(tmp_path, monkeypatch, capsys):
             == 401
         )
         assert cli.main(["history", str(path), "--clear"]) == 0
+        clear_out = capsys.readouterr().out
+        assert "1 queued submission(s)" in clear_out
         assert not client.get(url + "/history").json()["entries"]
         assert path.read_text() == "unchanged"
     with server() as client:
         url, page = open_page(client, path)
         assert not page["agentMessages"] and not page["sentHistory"]
-        assert poll(client, url)["general_message"] == "still queued"
         assert poll(client, url)["status"] == "waiting"
+        db_path = Path(os.environ["SPOTTER_HOME"]) / "history.db"
+        with closing(sqlite3.connect(db_path)) as db:
+            hidden_count = db.execute(
+                "SELECT COUNT(*) FROM history WHERE path=?", (str(path),)
+            ).fetchone()[0]
+            assert hidden_count == 0
         _, second = open_page(client, other)
         assert second["sentHistory"][0]["general_message"] == "other"
         assert poll(client, other_url)["general_message"] == "other"
@@ -205,7 +216,7 @@ def test_failed_delivery_commit_keeps_queue(tmp_path, monkeypatch):
             url + "/feedback", json={"general_message": "keep"}
         ).raise_for_status()
 
-        def fail(*args):
+        def fail(*args, **kwargs):
             raise sqlite3.OperationalError("write failed")
 
         with monkeypatch.context() as patch:
@@ -243,7 +254,10 @@ def test_private_existing_history_files():
     with history.connect() as db:
         db.execute("BEGIN IMMEDIATE")
         db.execute("UPDATE history SET visible=0")
-        db.execute("INSERT INTO history VALUES (NULL, 'a', 'b', '{}', 0, 1)")
+        db.execute(
+            "INSERT INTO history(path, session_id, payload, pending, visible) "
+            "VALUES ('a', 'b', '{}', 0, 1)"
+        )
         journal = home / "history.db-journal"
         assert journal.stat().st_mode & 0o077 == 0
 
@@ -326,3 +340,150 @@ def test_submit_during_poll_commit_is_not_lost(tmp_path, monkeypatch):
         second.result().raise_for_status()
         assert poll(client, url)["general_message"] == "second"
         assert poll(client, url)["status"] == "waiting"
+
+
+def test_sqlite_single_queue_delivers_row_without_memory_copy(tmp_path):
+    path = tmp_path / "plan.html"
+    path.write_text("<p>v1</p>")
+    rev = hashlib.sha256(path.read_bytes()).hexdigest()
+    with server() as client:
+        url, _ = open_page(client, path)
+        sid = url.rsplit("/", 1)[1]
+        # Write directly into SQLite (simulating an enqueue interrupted after DB commit).
+        history = History(Path(os.environ["SPOTTER_HOME"]))
+        history.append(
+            SessionState(session_id=sid, file_path=path),
+            SentBatch(
+                kind="feedback",
+                general_message="from sqlite only",
+                annotations=[],
+                revision=rev,
+            ),
+        )
+        first = poll(client, url)
+        assert first["status"] == "feedback"
+        assert first["general_message"] == "from sqlite only"
+        assert poll(client, url)["status"] == "waiting"
+
+
+def test_disconnected_poll_recheck_preserves_queue(tmp_path, monkeypatch):
+    path = tmp_path / "plan.html"
+    path.write_text("<p>v1</p>")
+    app = create_app("test-token", 8077)
+    started = threading.Event()
+    release = threading.Event()
+    disconnected = threading.Event()
+    real_pending = History.pending_events
+
+    def paused_pending(self, session, *, daemon_id):
+        if not disconnected.is_set():
+            started.set()
+            assert release.wait(2)
+            disconnected.set()
+        return real_pending(self, session, daemon_id=daemon_id)
+
+    monkeypatch.setattr(History, "pending_events", paused_pending)
+
+    class DisconnectAfterRead:
+        def __init__(self):
+            self.headers = {}
+
+        async def is_disconnected(self):
+            return disconnected.is_set()
+
+        async def receive(self):
+            await asyncio.sleep(0.01)
+            return {"type": "http.disconnect"} if disconnected.is_set() else {"type": "http.request"}
+
+    # Directly invoke the FastAPI poll handler via a second request check using TestClient
+    # by simulating disconnect during the SQLite read before delivery commit.
+    with TestClient(
+        app,
+        base_url="http://127.0.0.1:8077",
+        headers={"X-Spotter-Token": "test-token"},
+    ) as client:
+        url, _ = open_page(client, path)
+        sid = url.rsplit("/", 1)[1]
+        client.post(
+            url + "/feedback", json={"general_message": "keep me"}
+        ).raise_for_status()
+
+        poll_route = next(
+            route.endpoint
+            for route in app.routes
+            if getattr(route, "path", None) == "/api/sessions/{session_id}/poll"
+        )
+        req = DisconnectAfterRead()
+
+        async def run_first_poll():
+            task = asyncio.create_task(poll_route(sid, req, timeout=1.0))
+            while not started.is_set():
+                await asyncio.sleep(0.005)
+            release.set()
+            return await task
+
+        first = asyncio.run(run_first_poll())
+        assert first["status"] == "disconnected"
+        second = poll(client, url)
+        assert second["status"] == "feedback"
+        assert second["general_message"] == "keep me"
+
+
+def test_stale_pending_feedback_blocked_when_file_changes(tmp_path):
+    path = tmp_path / "plan.html"
+    path.write_text("<p>V1</p>")
+    with server() as client:
+        url, _ = open_page(client, path)
+        client.post(
+            url + "/feedback", json={"general_message": "old question"}
+        ).raise_for_status()
+    # Replace the file on disk without calling --clear.
+    path.write_text("<p>V2</p>")
+    with server() as client:
+        url, page = open_page(client, path)
+        assert poll(client, url)["status"] == "waiting"
+        assert page["sentHistory"][0]["general_message"] == "old question"
+        assert page["sentHistory"][0]["stale"] is True
+        assert page["pendingIds"] == []
+        client.post(
+            url + "/feedback", json={"general_message": "old question"}
+        ).raise_for_status()
+        resent = poll(client, url)
+        assert resent["status"] == "feedback"
+        assert resent["general_message"] == "old question"
+
+
+def test_private_home_rejects_symlink_file_and_foreign_owner(tmp_path, monkeypatch):
+    target = tmp_path / "shared_target"
+    target.mkdir(mode=0o755)
+    target.chmod(0o755)
+    link_home = tmp_path / "spotter_link"
+    link_home.symlink_to(target)
+    monkeypatch.setenv("SPOTTER_HOME", str(link_home))
+
+    with pytest.raises(OSError, match="symlink"):
+        ensure_private_home(link_home)
+    with pytest.raises(OSError, match="symlink"):
+        History(link_home)
+    with pytest.raises(OSError, match="symlink"):
+        cli._ensure_daemon()
+    with pytest.raises(OSError, match="symlink"):
+        cli._cmd_stop(None)
+    with pytest.raises(OSError, match="symlink"):
+        skill.manage(link_home, "install")
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755
+
+    # Non-directory path is rejected.
+    file_home = tmp_path / "not_a_dir"
+    file_home.write_text("oops")
+    with pytest.raises(OSError, match="directory"):
+        ensure_private_home(file_home)
+
+    # Foreign owner is rejected.
+    real_home = tmp_path / "foreign_home"
+    real_home.mkdir(mode=0o755)
+    real_home.chmod(0o755)
+    monkeypatch.setattr(os, "geteuid", lambda: os.getuid() + 1)
+    with pytest.raises(OSError, match="owned by the current user"):
+        ensure_private_home(real_home)
+    assert stat.S_IMODE(real_home.stat().st_mode) == 0o755

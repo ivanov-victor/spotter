@@ -89,7 +89,7 @@ def test_stale_page_cannot_approve(review):
 
 
 @pytest.mark.parametrize("reopen", [True, False])
-def test_change_before_poll_preserves_notes_only(review, reopen):
+def test_change_before_poll_marks_submission_stale(review, reopen):
     client, artifact, url = review
     client.post(
         url + "/approve", json={"message": "V1", "choices": [{"label": "A"}]}
@@ -100,12 +100,10 @@ def test_change_before_poll_preserves_notes_only(review, reopen):
             "/api/sessions/open", json={"path": str(artifact)}
         ).raise_for_status()
     data = poll(client, url)
-    assert data["status"] == "feedback"
-    assert data["approval_invalidated"] == "artifact_changed"
-    assert "Request approval" in _format_poll_output(data, artifact)
-    assert data["general_message"] == "V1"
-    assert data["revision"] != data["approved_revision"]
-    assert "choices" not in data
+    assert data["status"] == "waiting"
+    entries = client.get(url + "/history").raise_for_status().json()["entries"]
+    assert entries[0]["general_message"] == "V1"
+    assert entries[0]["stale"] is True
 
 
 def test_identical_group_names_across_forms(review):
