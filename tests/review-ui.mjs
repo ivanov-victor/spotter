@@ -32,13 +32,12 @@ let finish, payload;
 function fetch(url, options) {
   payload = JSON.parse(options.body);
   return new Promise(resolve => {
-    finish = status => resolve({ status, ok: status === 200, json: () => ({}), text: () => "error" });
+    finish = (status, batch) => resolve({ status, ok: status === 200, json: () => ({ batch }), text: () => "error" });
   });
 }
-const script = shell.split("<script>").at(-1).split("</script>")[0];
-new Function("window", "document", "EventSource", "fetch", "setTimeout", script)(
-  window, document, Element, fetch, () => {}
-);
+const launch = new Function("window", "document", "EventSource", "fetch", "setTimeout",
+  shell.split("<script>").at(-1).split("</script>")[0]);
+launch(window, document, Element, fetch, () => {});
 const port = new Element();
 port.start = port.postMessage = () => {};
 window.events.message({
@@ -117,3 +116,63 @@ emit("choices", { choices: [next, ...choices.slice(1)], changedKey: next.key, ch
 finish(200);
 await approved;
 check(get("choicesCount").textContent === "1", "a new selection was cleared during approval");
+
+// A submitted batch is a snapshot. A later draft must never enter its history.
+const sent = [
+  { kind: "text", heading: "Storage", quote: "seven days", selector: "#days", comment: "Why?" },
+  { kind: "element", heading: "Backup", quote: "Diagram", selector: "#flow", comment: "<add table>" }
+];
+for (const item of sent) emit("add_annotation", { payload: item });
+get("generalInput").value = "Ready?";
+const sending = get("sendBtn").events.click();
+note("next draft");
+const batch = { kind: "feedback", ...payload, ts: 42 };
+finish(200, batch);
+await sending;
+const entries = () => get("activityBody").all().filter(el => el.className === "history-entry");
+function checkHistory() {
+  const rows = entries();
+  check(rows.length === 3, "missing message or annotations");
+  check(rows[0].children.at(-1).textContent === "Ready?", "missing general text");
+  sent.forEach((item, i) => {
+    const [source, quote, comment] = rows[i + 1].children;
+    check(source.textContent.includes(item.heading) &&
+      source.textContent.includes(i ? "Inspect" : "Note"), "missing source");
+    check(quote.textContent === item.quote && comment.textContent === item.comment, "wrong note");
+  });
+}
+checkHistory();
+check(find("card-comment").length === 1, "sent notes remained editable");
+const again = get("sendBtn").events.click();
+check(payload.annotations.length === 1 && payload.annotations[0].comment === "next draft",
+  "history was resubmitted");
+finish(500);
+await again;
+checkHistory();
+check(find("card-comment").length === 1, "failed request cleared draft");
+window.__SPOTTER_BOOTSTRAP__.sentHistory = [batch];
+launch(window, document, Element, fetch, () => {});
+checkHistory();
+let jump;
+port.postMessage = msg => { jump = msg; };
+window.events.message({
+  source: get("artifact").contentWindow, ports: [port],
+  data: { type: "spotter:handshake", _spotterChannel: "test" }
+});
+entries()[1].events.click();
+check(jump.selector === "#days" && jump.original.quote === "seven days" && jump.scrollIntoView,
+  "history click lost its source");
+const historyTarget = new Function("document", "findNearestHeading",
+  inject.slice(inject.indexOf("  function normalizeText"), inject.indexOf("  function isMeaningfulSvgGroup")) +
+  inject.slice(inject.indexOf("  function historyTarget"), inject.indexOf("  function renderPins")) +
+  "return historyTarget;")(document, el => el.heading);
+const source = { innerText: "Keep for seven days.", heading: "Storage" };
+document.querySelectorAll = () => [source];
+check(historyTarget(jump.selector, jump.original) === source, "matching text not found");
+source.innerText = "Keep for six days.";
+check(!historyTarget(jump.selector, jump.original), "stale selector matched another quote");
+source.innerText = "Diagram";
+source.heading = "Backup";
+check(historyTarget("#flow", sent[1]) === source, "element not found");
+document.querySelectorAll = () => [source, source];
+check(!historyTarget("#flow", sent[1]), "ambiguous selector was accepted");

@@ -342,6 +342,24 @@
     return { kind, quote, heading, selector, html_snippet };
   }
 
+  // A positional selector can point to a different block after a reload.
+  function historyTarget(selector, original) {
+    const matches = document.querySelectorAll(selector);
+    if (matches.length !== 1) return null;
+    const el = matches[0];
+    if (original.heading && findNearestHeading(el) !== original.heading) return null;
+    if (original.html_snippet && normalizeText(el.outerHTML, 300) !== original.html_snippet) return null;
+    if (!original.quote) return original.html_snippet ? el : null;
+    const text = el.innerText || el.textContent;
+    if (original.kind === "element") {
+      return normalizeText(text, 160) === original.quote ? el : null;
+    }
+    // Selected text may be a substring, truncated by normalizeText at capture.
+    const quote = original.quote;
+    const fragment = quote.length === 160 && quote.endsWith("…") ? quote.slice(0, -1) : quote;
+    return normalizeText(text, Infinity).includes(fragment) ? el : null;
+  }
+
   function renderPins() {
     pinsLayer.innerHTML = "";
     for (const pin of pins) {
@@ -661,10 +679,13 @@
         return;
       }
       try {
-        const el = document.querySelector(msg.selector);
+        const el = msg.original
+          ? historyTarget(msg.selector, msg.original)
+          : document.querySelector(msg.selector);
         if (!el) {
           sidebarHighlightEl = null;
           sidebarBox.style.display = "none";
+          if (msg.original) postToShell({ type: "spotter:source_unavailable" });
           return;
         }
         sidebarHighlightEl = el;
@@ -681,6 +702,7 @@
       } catch (_) {
         sidebarHighlightEl = null;
         sidebarBox.style.display = "none";
+        if (msg.original) postToShell({ type: "spotter:source_unavailable" });
       }
     }
   });
