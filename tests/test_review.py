@@ -1,6 +1,7 @@
 """Review flow regression tests, without a listening socket."""
 
 import hashlib
+import json
 
 import pytest
 from fastapi.testclient import TestClient
@@ -25,6 +26,24 @@ def review(tmp_path):
 
 def poll(client, url):
     return client.get(url + "/poll?timeout=0.01").raise_for_status().json()
+
+
+@pytest.mark.parametrize("endpoint", ["feedback", "approve"])
+def test_sent_history_survives_poll_and_page_reload(review, endpoint):
+    client, _, url = review
+    notes = [
+        {"kind": "text", "selector": "p", "quote": "V1", "comment": "Why?"},
+        {"kind": "element", "selector": "p", "heading": "Plan", "comment": "<table>"},
+    ]
+    field = "general_message" if endpoint == "feedback" else "message"
+    response = client.post(url + "/" + endpoint, json={field: "Ready?", "annotations": notes})
+    batch = response.raise_for_status().json()["batch"]
+    assert batch["general_message"] == "Ready?"
+    assert batch["annotations"] == poll(client, url)["annotations"]
+    page = client.get("/view/" + url.split("/")[-1]).raise_for_status().text
+    bootstrap, _ = json.JSONDecoder().raw_decode(page.split("window.__SPOTTER_BOOTSTRAP__ = ", 1)[1])
+    assert bootstrap["sentHistory"] == [batch]
+    assert poll(client, url)["status"] == "waiting"
 
 
 def test_later_feedback_revokes_approval(review):

@@ -271,7 +271,7 @@
     }
 
     .activity-body {
-      max-height: 180px;
+      max-height: min(36vh, 360px);
       overflow-y: auto;
       padding: 0 12px 10px;
       display: flex;
@@ -284,6 +284,9 @@
     }
 
     .feed-item {
+      flex: none;
+      overflow-wrap: anywhere;
+      white-space: pre-wrap;
       background: var(--bg-card);
       border: 1px solid var(--border);
       border-radius: 6px;
@@ -298,6 +301,31 @@
     .feed-item.sent {
       border-left: 3px solid var(--green);
     }
+
+    .history-entry {
+      display: block;
+      width: 100%;
+      margin-top: 6px;
+      padding: 7px 0 2px;
+      border: 0;
+      border-top: 1px solid var(--border);
+      border-radius: 0;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      text-align: left;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    button.history-entry:is(:hover, :focus-visible) { color: var(--accent); }
+    .history-source { font-weight: 600; margin-bottom: 3px; }
+    .history-quote {
+      margin: 4px 0;
+      padding-left: 7px;
+      border-left: 2px solid var(--border);
+      color: var(--text-muted);
+    }
+    .history-entry span { display: block; }
 
     .feed-meta {
       font-size: 11px;
@@ -686,8 +714,14 @@
           waiting: "Waiting",
           working: "Working",
           offline: "Offline",
-          activity: "Activity",
-          drafts: "Annotations",
+          activity: "History and replies",
+          drafts: "Draft notes",
+          general: "General message",
+          showSource: "Show in document",
+          sourceUnavailable: "Could not verify the original fragment.",
+          sourceHidden: "The original fragment is hidden.",
+          historyNote: "Note",
+          historyInspect: "Inspect",
           emptyDrafts: "Select text or toggle Inspect [I] (or Alt+Click) to annotate elements.",
           generalPlaceholder: "General feedback for the agent (Cmd/Ctrl+Enter to send)...",
           send: "Send to Agent",
@@ -705,7 +739,6 @@
           staleApproval: "File changed. Review the updated page and approve again.",
           approvedToast: "Artifact approved. Review complete.",
           errorEmpty: "Add at least one annotation or general comment.",
-          annotationsShort: "notes",
           choicesTitle: "Selected",
           choicesHint: "Sent when you click Approve",
           choicesShort: "choices",
@@ -724,7 +757,13 @@
           working: "В работе",
           offline: "Офлайн",
           activity: "История и ответы",
-          drafts: "Заметки",
+          drafts: "Черновики заметок",
+          general: "Общее сообщение",
+          showSource: "Показать в документе",
+          sourceUnavailable: "Не удалось подтвердить исходный фрагмент.",
+          sourceHidden: "Исходный фрагмент скрыт.",
+          historyNote: "Заметка",
+          historyInspect: "Инспектор",
           emptyDrafts: "Выделите текст или включите Инспектор [I] (либо Alt+Click), чтобы добавить заметку.",
           generalPlaceholder: "Общий комментарий агенту (Cmd/Ctrl+Enter — отправить)...",
           send: "Отправить агенту",
@@ -742,7 +781,6 @@
           staleApproval: "Файл изменился. Проверьте обновлённую страницу и подтвердите ещё раз.",
           approvedToast: "Артефакт одобрен. Ревью завершено.",
           errorEmpty: "Добавьте хотя бы одну заметку или общий комментарий.",
-          annotationsShort: "заметок",
           choicesTitle: "Выбрано",
           choicesHint: "Отправится по кнопке «Одобрить»",
           choicesShort: "выборов",
@@ -776,7 +814,7 @@
       let lang = safeStorageGet("spotter_lang") === "ru" ? "ru" : "en";
       let pickerEnabled = false;
       let savedScrollY = 0;
-      let activityCollapsed = true;
+      let activityCollapsed = !boot.sentHistory?.length && !boot.agentMessages?.length;
       let allowLocalJs = Boolean(boot.allowLocalJs);
       let scriptCount = Number(boot.scriptCount || 0);
       let rawChoices = [];
@@ -933,6 +971,42 @@
         return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       }
 
+      function historyEntry(comment, annotation) {
+        const linked = Boolean(annotation?.selector && (annotation.quote || annotation.html_snippet));
+        const entry = document.createElement(linked ? "button" : "div");
+        entry.className = "history-entry";
+        const source = document.createElement("span");
+        source.className = "history-source";
+        const kind = t(annotation?.kind === "text" ? "historyNote" : "historyInspect");
+        source.textContent = annotation
+          ? [kind, annotation.heading].filter(Boolean).join(" · ")
+          : t("general");
+        entry.appendChild(source);
+        if (annotation?.quote || annotation?.selector) {
+          const quote = document.createElement("span");
+          quote.className = "history-quote";
+          quote.textContent = annotation.quote || annotation.selector;
+          entry.appendChild(quote);
+        }
+        const text = document.createElement("span");
+        text.textContent = comment;
+        entry.appendChild(text);
+        if (linked) {
+          entry.type = "button";
+          entry.title = t("showSource");
+          source.textContent += " ↗";
+          entry.addEventListener("click", () => {
+            if (!iframePort) return showToast(t("sourceUnavailable"), true);
+            const { selector, quote, heading, html_snippet, kind } = annotation;
+            postToIframe({
+              type: "spotter:highlight", selector, scrollIntoView: true,
+              original: { quote, heading, html_snippet, kind }
+            });
+          });
+        }
+        return entry;
+      }
+
       function renderActivity() {
         const items = [];
         agentMessages.forEach((m) => items.push({ type: "agent", ts: m.ts || 0, text: m.text }));
@@ -941,7 +1015,7 @@
           ts: b.ts || 0,
           kind: b.kind,
           general_message: b.general_message,
-          count: (b.annotations || []).length,
+          annotations: b.annotations || [],
           choiceCount: (b.choices || []).length
         }));
         items.sort((a, b) => a.ts - b.ts);
@@ -971,16 +1045,25 @@
           if (item.type === "agent") {
             body.textContent = item.text;
           } else {
-            const parts = [];
-            if (item.general_message) parts.push(item.general_message);
-            if (item.choiceCount > 0) parts.push(item.choiceCount + " " + t("choicesShort"));
-            if (item.count > 0) parts.push(item.count + " " + t("annotationsShort"));
-            body.textContent = parts.join(" · ") || "—";
+            if (item.choiceCount > 0) body.textContent = item.choiceCount + " " + t("choicesShort");
+            if (item.general_message) body.appendChild(historyEntry(item.general_message));
+            for (const annotation of item.annotations) {
+              body.appendChild(historyEntry(annotation.comment, annotation));
+            }
           }
           el.append(meta, body);
           activityBody.appendChild(el);
         });
-        activityBody.scrollTop = activityBody.scrollHeight;
+        // Keep the start of a long submission visible.
+        const last = activityBody.lastElementChild;
+        if (last) {
+          if (last.offsetHeight > activityBody.clientHeight) {
+            const top = activityBody.getBoundingClientRect().top + activityBody.clientTop;
+            activityBody.scrollTop += last.getBoundingClientRect().top - top;
+          } else {
+            activityBody.scrollTop = activityBody.scrollHeight;
+          }
+        }
       }
 
       function renderDrafts(focusId) {
@@ -1002,10 +1085,10 @@
           card.dataset.id = draft.id;
 
           card.addEventListener("mouseenter", () => {
-            postToIframe({ type: "spotter:highlight", selector: draft.selector, scrollIntoView: false });
+            postToIframe({ type: "spotter:highlight", selector: draft.selector, draftHover: true });
           });
           card.addEventListener("mouseleave", () => {
-            postToIframe({ type: "spotter:highlight", selector: null, scrollIntoView: false });
+            postToIframe({ type: "spotter:highlight", selector: null, draftHover: true });
           });
           card.addEventListener("click", (ev) => {
             if (ev.target.closest("button, textarea")) return;
@@ -1299,7 +1382,10 @@
             approvedAwaitingReload = getActiveChoices().length === 0;
             renderChoices();
           }
-          if (res.batch) sentHistory.push(res.batch);
+          if (res.batch) {
+            sentHistory.push(res.batch);
+            activityCollapsed = false;
+          }
           renderDrafts();
           renderActivity();
           postToIframe({ type: "spotter:highlight", selector: null, scrollIntoView: false });
@@ -1333,7 +1419,7 @@
       }
 
       draftsList.addEventListener("mouseleave", () => {
-        postToIframe({ type: "spotter:highlight", selector: null, scrollIntoView: false });
+        postToIframe({ type: "spotter:highlight", selector: null, draftHover: true });
       });
 
       jsToggleBtn.addEventListener("click", handleToggleJs);
@@ -1407,6 +1493,8 @@
             });
           }
           syncPins();
+        } else if (msg.type === "spotter:source_unavailable") {
+          showToast(t(msg.hidden ? "sourceHidden" : "sourceUnavailable"), true);
         } else if (msg.type === "spotter:open_link" && typeof msg.url === "string") {
           try {
             const parsed = new URL(msg.url);

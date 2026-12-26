@@ -37,6 +37,7 @@
   let pickerEnabled = false;
   let hoveredEl = null;
   let sidebarHighlightEl = null;
+  let historyFrame = null;
   let altHeld = false;
   let pins = [];
   let pendingDraft = null;
@@ -342,6 +343,80 @@
     return { kind, quote, heading, selector, html_snippet };
   }
 
+  // A positional selector can point to a different block after a reload.
+  function historyTarget(selector, original) {
+    const matches = document.querySelectorAll(selector);
+    if (matches.length !== 1) return null;
+    const el = matches[0];
+    if (original.heading && findNearestHeading(el) !== original.heading) return null;
+    if (original.html_snippet && normalizeText(el.outerHTML, 300) !== original.html_snippet) return null;
+    if (!original.quote) return original.html_snippet ? el : null;
+    const text = el.innerText || el.textContent;
+    if (original.kind === "element") {
+      return normalizeText(text, 160) === original.quote ? el : null;
+    }
+    // Selected text may be a substring, truncated by normalizeText at capture.
+    const quote = original.quote;
+    const fragment = quote.length === 160 && quote.endsWith("…") ? quote.slice(0, -1) : quote;
+    return normalizeText(text, Infinity).includes(fragment) ? el : null;
+  }
+
+  function clearSidebarHighlight() {
+    if (historyFrame !== null) cancelAnimationFrame(historyFrame);
+    historyFrame = null;
+    sidebarHighlightEl = null;
+    sidebarBox.style.display = "none";
+  }
+
+  function visibleRect(el) {
+    const rect = el.getBoundingClientRect();
+    if (!rect.width || !rect.height || getComputedStyle(el).visibility !== "visible") return null;
+    if (el.checkVisibility && !el.checkVisibility({ opacityProperty: true })) return null;
+    return rect;
+  }
+
+  function highlightSource(msg) {
+    // Crossing the drafts panel must not interrupt a history jump.
+    if (msg.draftHover && historyFrame !== null) return;
+    clearSidebarHighlight();
+    if (!msg.selector) return;
+    const el = msg.original
+      ? historyTarget(msg.selector, msg.original)
+      : document.querySelector(msg.selector);
+    if (!el) {
+      if (msg.original) postToShell({ type: "spotter:source_unavailable" });
+      return;
+    }
+    if (msg.original) {
+      // Only reveal verified targets. Leave the disclosure closed for its own summary.
+      for (let child = el; child.parentElement; child = child.parentElement) {
+        const parent = child.parentElement;
+        if (parent.localName === "details" && child !== parent.querySelector(":scope > summary")) {
+          parent.open = true;
+        }
+      }
+      if (!visibleRect(el)) {
+        postToShell({ type: "spotter:source_unavailable", hidden: true });
+        return;
+      }
+    }
+    if (msg.scrollIntoView) el.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (!msg.original) {
+      sidebarHighlightEl = el;
+      positionRectBox(sidebarBox, el.getBoundingClientRect());
+      return;
+    }
+    // Follow smooth scrolling and stop immediately if the source disappears.
+    const until = performance.now() + 2000;
+    function draw() {
+      const rect = visibleRect(el);
+      if (!rect || performance.now() >= until) return clearSidebarHighlight();
+      positionRectBox(sidebarBox, rect);
+      historyFrame = requestAnimationFrame(draw);
+    }
+    draw();
+  }
+
   function renderPins() {
     pinsLayer.innerHTML = "";
     for (const pin of pins) {
@@ -382,7 +457,7 @@
   function renderHighlights() {
     if (sidebarHighlightEl && document.documentElement.contains(sidebarHighlightEl)) {
       positionRectBox(sidebarBox, sidebarHighlightEl.getBoundingClientRect());
-    } else {
+    } else if (historyFrame === null) {
       sidebarHighlightEl = null;
       sidebarBox.style.display = "none";
     }
@@ -655,32 +730,11 @@
       }
       emitChoices(null, { restored: true });
     } else if (msg.type === "spotter:highlight") {
-      if (!msg.selector) {
-        sidebarHighlightEl = null;
-        sidebarBox.style.display = "none";
-        return;
-      }
       try {
-        const el = document.querySelector(msg.selector);
-        if (!el) {
-          sidebarHighlightEl = null;
-          sidebarBox.style.display = "none";
-          return;
-        }
-        sidebarHighlightEl = el;
-        if (msg.scrollIntoView) {
-          el.scrollIntoView({ behavior: "smooth", block: "center" });
-          requestAnimationFrame(() => {
-            if (sidebarHighlightEl === el) {
-              positionRectBox(sidebarBox, el.getBoundingClientRect());
-            }
-          });
-        } else {
-          positionRectBox(sidebarBox, el.getBoundingClientRect());
-        }
+        highlightSource(msg);
       } catch (_) {
-        sidebarHighlightEl = null;
-        sidebarBox.style.display = "none";
+        clearSidebarHighlight();
+        if (msg.original) postToShell({ type: "spotter:source_unavailable" });
       }
     }
   });
