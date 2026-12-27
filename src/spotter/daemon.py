@@ -1050,6 +1050,12 @@ def create_app(
     async def open_session(req: OpenSessionRequest) -> dict[str, Any]:
         if not req.path.strip() or "\x00" in req.path:
             raise HTTPException(status_code=400, detail="Invalid file path")
+        if (req.project and "\x00" in req.project) or (
+            req.conversation_id and "\x00" in req.conversation_id
+        ):
+            raise HTTPException(status_code=400, detail="Invalid dialog metadata")
+        project = (req.project or "").strip()
+        conversation_id = (req.conversation_id or "").strip()
         try:
             resolved = Path(req.path).expanduser().resolve()
             exists_and_file = resolved.exists() and resolved.is_file()
@@ -1126,6 +1132,16 @@ def create_app(
                     },
                 )
 
+        if req.tool and conversation_id:
+            async with session.history_lock:
+                await run_history(
+                    History.link_dialog,
+                    session,
+                    project=project,
+                    tool=req.tool,
+                    conversation_id=conversation_id,
+                )
+
         _prune_launch_keys()
         launch_key = secrets.token_urlsafe(32)
         launch_keys[launch_key] = (sid, time.monotonic() + _LAUNCH_KEY_TTL)
@@ -1136,6 +1152,12 @@ def create_app(
             "url": f"http://127.0.0.1:{port}/view/{sid}?k={launch_key}",
             "has_active_viewers": len(session.sse_queues) > 0,
         }
+
+    @app.get("/api/sessions/{session_id}/dialogs", dependencies=[Depends(verify_api_auth)])
+    async def read_dialogs(session_id: str) -> dict[str, Any]:
+        session = get_session_or_404(session_id)
+        dialogs = await run_history(History.dialogs, session)
+        return {"file": str(session.file_path), "dialogs": dialogs}
 
     @app.get("/view/{session_id}")
     async def view_session(
