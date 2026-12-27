@@ -66,6 +66,20 @@ class History:
                 );
                 CREATE INDEX IF NOT EXISTS report_dialogs_document
                     ON report_dialogs(path, session_id, is_creator DESC, last_opened_at DESC, id DESC);
+                CREATE TABLE IF NOT EXISTS reports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    project TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    last_opened_at REAL NOT NULL,
+                    UNIQUE(path, session_id)
+                );
+                CREATE INDEX IF NOT EXISTS reports_opened
+                    ON reports(last_opened_at DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS reports_project
+                    ON reports(project, last_opened_at DESC, id DESC);
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(history)")}
             if "daemon_id" not in columns:
@@ -340,3 +354,148 @@ class History:
                 last_opened_at,
             ) in rows
         ]
+
+    def register_report(
+        self,
+        session: SessionState,
+        *,
+        title: str,
+        project: str,
+        now: float | None = None,
+    ) -> dict:
+        ts = time.time() if now is None else now
+        clean_title = title.strip()
+        clean_project = project.strip()
+        path_str = str(session.file_path)
+        sid = session.session_id
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT id, title, project, created_at FROM reports "
+                "WHERE path=? AND session_id=?",
+                (path_str, sid),
+            ).fetchone()
+            if existing is not None:
+                row_id, prev_title, prev_project, created_at = existing
+                next_title = clean_title or prev_title
+                next_project = prev_project or clean_project
+                db.execute(
+                    "UPDATE reports SET title=?, project=?, last_opened_at=? WHERE id=?",
+                    (next_title, next_project, ts, row_id),
+                )
+                return {
+                    "id": row_id,
+                    "path": path_str,
+                    "session_id": sid,
+                    "title": next_title,
+                    "project": next_project,
+                    "created_at": created_at,
+                    "last_opened_at": ts,
+                }
+
+            cursor = db.execute(
+                "INSERT INTO reports("
+                "path, session_id, title, project, created_at, last_opened_at"
+                ") VALUES (?, ?, ?, ?, ?, ?)",
+                (path_str, sid, clean_title, clean_project, ts, ts),
+            )
+            return {
+                "id": cursor.lastrowid,
+                "path": path_str,
+                "session_id": sid,
+                "title": clean_title,
+                "project": clean_project,
+                "created_at": ts,
+                "last_opened_at": ts,
+            }
+
+    def list_reports(
+        self,
+        *,
+        project: str | None = None,
+        query: str | None = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        clean_project = (project or "").strip()
+        needle = (query or "").strip().casefold()
+        cap = max(0, int(limit))
+        with self.connect() as db:
+            if clean_project:
+                rows = db.execute(
+                    "SELECT id, path, session_id, title, project, created_at, last_opened_at "
+                    "FROM reports WHERE project=? "
+                    "ORDER BY last_opened_at DESC, id DESC",
+                    (clean_project,),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT id, path, session_id, title, project, created_at, last_opened_at "
+                    "FROM reports ORDER BY last_opened_at DESC, id DESC"
+                ).fetchall()
+
+            matched = []
+            for row in rows:
+                row_id, path_str, sid, title, row_project, created_at, last_opened_at = row
+                if needle and not (
+                    needle in title.casefold()
+                    or needle in path_str.casefold()
+                    or needle in row_project.casefold()
+                ):
+                    continue
+                matched.append(
+                    (row_id, path_str, sid, title, row_project, created_at, last_opened_at)
+                )
+                if len(matched) >= cap:
+                    break
+
+            dialogs_by_key: dict[tuple[str, str], list[dict]] = {}
+            if matched:
+                dialog_rows = db.execute(
+                    "SELECT id, path, session_id, project, tool, conversation_id, "
+                    "is_creator, created_at, last_opened_at "
+                    "FROM report_dialogs "
+                    "ORDER BY is_creator DESC, last_opened_at DESC, id DESC"
+                ).fetchall()
+                for (
+                    d_id,
+                    d_path,
+                    d_sid,
+                    d_project,
+                    d_tool,
+                    d_conv,
+                    d_creator,
+                    d_created,
+                    d_opened,
+                ) in dialog_rows:
+                    dialogs_by_key.setdefault((d_path, d_sid), []).append(
+                        {
+                            "id": d_id,
+                            "path": d_path,
+                            "session_id": d_sid,
+                            "project": d_project,
+                            "tool": d_tool,
+                            "conversation_id": d_conv,
+                            "is_creator": bool(d_creator),
+                            "created_at": d_created,
+                            "last_opened_at": d_opened,
+                        }
+                    )
+
+        results: list[dict] = []
+        for row_id, path_str, sid, title, row_project, created_at, last_opened_at in matched:
+            linked = dialogs_by_key.get((path_str, sid), [])
+            results.append(
+                {
+                    "id": row_id,
+                    "path": path_str,
+                    "session_id": sid,
+                    "title": title,
+                    "project": row_project,
+                    "created_at": created_at,
+                    "last_opened_at": last_opened_at,
+                    "dialogs": linked,
+                    "tool": linked[0]["tool"] if linked else None,
+                    "exists": Path(path_str).is_file(),
+                }
+            )
+        return results

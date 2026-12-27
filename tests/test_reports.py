@@ -1,0 +1,212 @@
+"""Tests for the report catalog, default ~/.spotter/reports/ paths, and `spotter reports` (stage 1.3)."""
+
+from __future__ import annotations
+
+import json
+import os
+from contextlib import contextmanager
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from spotter import cli
+from spotter.daemon import _extract_html_title, create_app
+from spotter.history import History
+
+
+@contextmanager
+def server():
+    with TestClient(
+        create_app("test-token", 8077),
+        base_url="http://127.0.0.1:8077",
+        headers={"X-Spotter-Token": "test-token"},
+    ) as client:
+        yield client
+
+
+def test_extract_html_title_priority_and_fallback() -> None:
+    assert _extract_html_title(
+        "<html><head><title>  План &amp; Схема  </title></head><body><h1>Другой</h1></body></html>",
+        "fallback",
+    ) == "План & Схема"
+    assert _extract_html_title(
+        "<html><body><h1>  Заголовок\n  страницы  </h1></body></html>",
+        "fallback",
+    ) == "Заголовок страницы"
+    assert _extract_html_title("<html><body><p>No title</p></body></html>", "plan") == "plan"
+    long_title = "A" * 200
+    assert len(_extract_html_title(f"<title>{long_title}</title>", "plan")) == 140
+
+
+def test_default_report_path_distinguishes_same_name_projects(tmp_path: Path, monkeypatch) -> None:
+    home = tmp_path / "spotter_home"
+    monkeypatch.setenv("SPOTTER_HOME", str(home))
+    repo_a = tmp_path / "a" / "app"
+    repo_b = tmp_path / "b" / "app"
+    repo_a.mkdir(parents=True)
+    repo_b.mkdir(parents=True)
+
+    path_a = cli._default_report_path("plan.html", project_root=repo_a, home=home)
+    path_b = cli._default_report_path("plan", project_root=repo_b, home=home)
+    assert path_a != path_b
+    assert path_a.is_relative_to(home / "reports")
+    assert path_b.is_relative_to(home / "reports")
+    assert path_a.name == "plan.html"
+    assert path_b.name == "plan.html"
+
+    # Non-ASCII and traversal characters produce safe directory/file names inside reports/.
+    weird = cli._default_report_path("../../План запуска", project_root=repo_a, home=home)
+    assert weird.is_relative_to(home / "reports")
+    assert ".." not in weird.parts
+    assert weird.suffix == ".html"
+
+
+def test_open_registers_reports_and_filters_by_project_and_title(tmp_path: Path) -> None:
+    proj_a = tmp_path / "spotter"
+    proj_b = tmp_path / "website"
+    proj_a.mkdir()
+    proj_b.mkdir()
+    file_a = proj_a / "plan.html"
+    file_b = proj_b / "plan.html"
+    file_a.write_text("<html><head><title>План внедрения</title></head></html>", encoding="utf-8")
+    file_b.write_text("<html><body><h1>План запуска сайта</h1></body></html>", encoding="utf-8")
+
+    with server() as client:
+        first = client.post(
+            "/api/sessions/open",
+            json={
+                "path": str(file_a),
+                "project": str(proj_a),
+                "tool": "codex",
+                "conversation_id": "codex-1",
+            },
+        ).raise_for_status().json()
+        client.post(
+            "/api/sessions/open",
+            json={
+                "path": str(file_b),
+                "project": str(proj_b),
+                "tool": "agy",
+                "conversation_id": "agy-2",
+            },
+        ).raise_for_status()
+
+        # Clearing chat history must NOT erase report catalog or dialog links.
+        client.post(
+            f"/api/sessions/{first['session_id']}/feedback",
+            json={"general_message": "note"},
+        ).raise_for_status()
+        client.post("/api/history", json={"path": str(file_a), "clear": True}).raise_for_status()
+
+        # Filter by project.
+        in_a = client.get("/api/reports", params={"project": str(proj_a)}).raise_for_status().json()["reports"]
+        assert len(in_a) == 1
+        assert in_a[0]["title"] == "План внедрения"
+        assert in_a[0]["tool"] == "codex"
+        assert in_a[0]["exists"] is True
+
+        # Case-insensitive Cyrillic search across all projects.
+        matched = client.get("/api/reports", params={"q": "ЗАПУСКА"}).raise_for_status().json()["reports"]
+        assert len(matched) == 1
+        assert matched[0]["title"] == "План запуска сайта"
+        assert matched[0]["tool"] == "agy"
+
+        # All reports ordered newest first.
+        all_reports = client.get("/api/reports").raise_for_status().json()["reports"]
+        assert [r["title"] for r in all_reports] == ["План запуска сайта", "План внедрения"]
+
+        # Reopening with same path preserves initial project and updates title when changed.
+        file_a.write_text("<title>План внедрения v2</title>", encoding="utf-8")
+        client.post(
+            "/api/sessions/open",
+            json={"path": str(file_a), "project": str(tmp_path / "other")},
+        ).raise_for_status()
+        refreshed = client.get("/api/reports", params={"project": str(proj_a)}).raise_for_status().json()["reports"]
+        assert len(refreshed) == 1
+        assert refreshed[0]["title"] == "План внедрения v2"
+        assert refreshed[0]["project"] == str(proj_a)
+
+
+def test_cli_reports_non_interactive_json_and_path(tmp_path: Path, monkeypatch, capsys) -> None:
+    repo_a = tmp_path / "repo_a"
+    repo_b = tmp_path / "repo_b"
+    for repo in (repo_a, repo_b):
+        repo.mkdir()
+        (repo / ".git").mkdir()
+
+    monkeypatch.chdir(repo_a)
+    assert cli.main(["path", "arch-plan", "--mkdir"]) == 0
+    created_path = Path(capsys.readouterr().out.strip())
+    assert created_path.parent.is_dir()
+    assert created_path.is_relative_to(Path(os.environ["SPOTTER_HOME"]) / "reports")
+    created_path.write_text("<title>Архитектура</title>", encoding="utf-8")
+
+    other_file = repo_b / "plan.html"
+    other_file.write_text("<title>План запуска</title>", encoding="utf-8")
+
+    # Seed SQLite directly to verify `spotter reports` works completely offline (no daemon).
+    from spotter.models import SessionState
+
+    history = History(Path(os.environ["SPOTTER_HOME"]))
+    history.register_report(
+        SessionState(session_id=cli._compute_session_id(created_path), file_path=created_path),
+        title="Архитектура",
+        project=str(repo_a.resolve()),
+        now=100.0,
+    )
+    history.register_report(
+        SessionState(session_id=cli._compute_session_id(other_file), file_path=other_file),
+        title="План запуска",
+        project=str(repo_b.resolve()),
+        now=200.0,
+    )
+
+    assert cli.main(["reports", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert [r["title"] for r in data["reports"]] == ["Архитектура"]
+
+    assert cli.main(["reports", "--all", "--json"]) == 0
+    data_all = json.loads(capsys.readouterr().out)
+    assert [r["title"] for r in data_all["reports"]] == ["План запуска", "Архитектура"]
+
+    assert cli.main(["reports", "--all", "-q", "запуска", "--no-interactive"]) == 0
+    text_out = capsys.readouterr().out
+    assert "План запуска" in text_out
+    assert "Архитектура" not in text_out
+
+
+def test_reports_picker_state_navigation_search_toggle_and_select() -> None:
+    reports = [
+        {"title": "План A", "project": "/p/spotter", "path": "/p/spotter/a.html", "tool": "codex", "exists": True, "last_opened_at": 300.0},
+        {"title": "Отчёт B", "project": "/p/spotter", "path": "/p/spotter/b.html", "tool": "agy", "exists": True, "last_opened_at": 200.0},
+        {"title": "План запуска", "project": "/p/site", "path": "/p/site/c.html", "tool": None, "exists": True, "last_opened_at": 100.0},
+    ]
+    state = cli._ReportsPickerState(reports, current_project="/p/spotter")
+    assert [r["title"] for r in state.visible_reports()] == ["План A", "Отчёт B"]
+
+    state.handle_key("DOWN")
+    assert state.selected_index == 1
+    state.handle_key("a")
+    assert state.show_all is True
+    assert state.selected_index == 0
+    assert len(state.visible_reports()) == 3
+
+    # Search in Cyrillic.
+    state.handle_key("/")
+    for ch in "зап":
+        state.handle_key(ch)
+    assert [r["title"] for r in state.visible_reports()] == ["План запуска"]
+
+    action, chosen = state.handle_key("ENTER")
+    assert action == "open"
+    assert chosen["title"] == "План запуска"
+
+    # ESC exits search mode and clears query.
+    action, _ = state.handle_key("ESC")
+    assert action == "continue"
+    assert state.search_mode is False
+    assert state.query == ""
+    assert len(state.visible_reports()) == 3
+
+    action, _ = state.handle_key("q")
+    assert action == "quit"

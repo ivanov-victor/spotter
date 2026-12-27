@@ -241,6 +241,238 @@ def _detect_project_root(file_path: Path, cwd: Path | None = None) -> Path:
     return _find_git_root(start) or start
 
 
+def _slugify(raw: str, *, default: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")[:40].strip("-")
+    if slug:
+        return slug
+    return f"{default}-{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:6]}"
+
+
+def _default_report_path(
+    name: str,
+    *,
+    project_root: Path | None = None,
+    home: Path | None = None,
+) -> Path:
+    base_home = ensure_private_home(home if home is not None else _spotter_home())
+    root = (
+        project_root
+        if project_root is not None
+        else _detect_project_root(base_home / "reports" / "placeholder.html")
+    ).resolve()
+    proj_slug = _slugify(root.name, default="project")
+    proj_hash = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:4]
+    stem = re.sub(r"\.(?:xhtml|html|htm)$", "", name.strip(), flags=re.IGNORECASE)
+    report_slug = _slugify(stem, default="report")
+    return base_home / "reports" / f"{proj_slug}-{proj_hash}" / report_slug / f"{report_slug}.html"
+
+
+def _shorten_home(path_str: str) -> str:
+    try:
+        home_str = str(Path.home())
+    except RuntimeError:
+        return path_str
+    if path_str == home_str:
+        return "~"
+    prefix = home_str + os.sep
+    if path_str.startswith(prefix):
+        return "~/" + path_str[len(prefix) :]
+    return path_str
+
+
+def _tool_label(tool: str | None) -> str:
+    if tool == "codex":
+        return "Codex"
+    if tool == "agy":
+        return "agy"
+    return "—"
+
+
+class _ReportsPickerState:
+    """Interactive selection and live search state for `spotter reports`."""
+
+    def __init__(
+        self,
+        all_reports: list[dict[str, Any]],
+        *,
+        current_project: str,
+        show_all: bool = False,
+        query: str = "",
+    ) -> None:
+        self.all_reports = all_reports
+        self.current_project = current_project
+        self.show_all = show_all
+        self.query = query
+        self.search_mode = False
+        self.selected_index = 0
+
+    def visible_reports(self) -> list[dict[str, Any]]:
+        needle = self.query.strip().casefold()
+        items: list[dict[str, Any]] = []
+        for report in self.all_reports:
+            if not self.show_all and self.current_project and report.get("project") != self.current_project:
+                continue
+            if needle and not (
+                needle in (report.get("title") or "").casefold()
+                or needle in (report.get("path") or "").casefold()
+                or needle in (report.get("project") or "").casefold()
+            ):
+                continue
+            items.append(report)
+        return items
+
+    def _clamp(self, count: int) -> None:
+        if count <= 0:
+            self.selected_index = 0
+        else:
+            self.selected_index = max(0, min(self.selected_index, count - 1))
+
+    def handle_key(self, key: str) -> tuple[str, dict[str, Any] | None]:
+        items = self.visible_reports()
+        self._clamp(len(items))
+
+        if key == "CTRL_C":
+            return ("quit", None)
+        if key == "ENTER":
+            if items:
+                return ("open", items[self.selected_index])
+            return ("continue", None)
+        if key == "UP":
+            self.selected_index -= 1
+            self._clamp(len(items))
+            return ("continue", None)
+        if key == "DOWN":
+            self.selected_index += 1
+            self._clamp(len(items))
+            return ("continue", None)
+        if key == "ESC":
+            if self.search_mode or self.query:
+                self.search_mode = False
+                self.query = ""
+                self.selected_index = 0
+                return ("continue", None)
+            return ("quit", None)
+
+        if self.search_mode:
+            if key == "BACKSPACE":
+                self.query = self.query[:-1]
+                self.selected_index = 0
+            elif key == "TAB":
+                self.show_all = not self.show_all
+                self.selected_index = 0
+            elif len(key) == 1 and key.isprintable():
+                self.query += key
+                self.selected_index = 0
+            return ("continue", None)
+
+        if key == "q":
+            return ("quit", None)
+        if key in ("TAB", "a"):
+            self.show_all = not self.show_all
+            self.selected_index = 0
+            return ("continue", None)
+        if key == "/":
+            self.search_mode = True
+            return ("continue", None)
+        if key == "k":
+            self.selected_index -= 1
+            self._clamp(len(items))
+            return ("continue", None)
+        if key == "j":
+            self.selected_index += 1
+            self._clamp(len(items))
+            return ("continue", None)
+        return ("continue", None)
+
+
+def _format_report_row(report: dict[str, Any]) -> str:
+    title = (report.get("title") or Path(report["path"]).stem).strip()
+    project = report.get("project") or ""
+    proj_name = Path(project).name if project else "—"
+    tool = _tool_label(report.get("tool"))
+    ts = report.get("last_opened_at")
+    stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else ""
+    missing = " [missing]" if not report.get("exists", True) else ""
+    short_path = _shorten_home(report["path"])
+    return f"{title}{missing}  ·  {proj_name}  ·  {tool}  ·  {stamp}\n    {short_path}"
+
+
+def _render_reports_screen(state: _ReportsPickerState) -> str:
+    items = state.visible_reports()
+    state._clamp(len(items))
+    scope = "All projects" if state.show_all else f"Project: {Path(state.current_project).name or state.current_project}"
+    search_label = f"/{state.query}_" if state.search_mode else (f"/{state.query}" if state.query else "/ search")
+    lines = [
+        f"Spotter Reports  [{scope}]  {search_label}",
+        "↑/↓ move  Enter open  / search  a/Tab toggle all  q quit",
+        "",
+    ]
+    if not items:
+        hint = "No reports match." if state.show_all or state.query else "No reports in this project yet. Press 'a' or Tab to view all projects."
+        lines.append(f"  {hint}")
+        return "\n".join(lines)
+    for idx, item in enumerate(items):
+        marker = "> " if idx == state.selected_index else "  "
+        row_lines = _format_report_row(item).splitlines()
+        lines.append(f"{marker}{row_lines[0]}")
+        for extra in row_lines[1:]:
+            lines.append(f"  {extra}")
+    return "\n".join(lines)
+
+
+def _read_picker_key(fd: int) -> str:
+    raw = os.read(fd, 1)
+    if not raw:
+        return "CTRL_C"
+    if raw == b"\x03":
+        return "CTRL_C"
+    if raw in (b"\r", b"\n"):
+        return "ENTER"
+    if raw in (b"\x7f", b"\x08"):
+        return "BACKSPACE"
+    if raw == b"\t":
+        return "TAB"
+    if raw == b"\x1b":
+        import select
+
+        if select.select([fd], [], [], 0.05)[0]:
+            seq = os.read(fd, 2)
+            if seq == b"[A":
+                return "UP"
+            if seq == b"[B":
+                return "DOWN"
+        return "ESC"
+    first = raw[0]
+    if first >= 0xC0:
+        needed = 1 if first < 0xE0 else (2 if first < 0xF0 else 3)
+        raw += os.read(fd, needed)
+    return raw.decode("utf-8", errors="ignore")
+
+
+def _run_reports_picker(state: _ReportsPickerState) -> dict[str, Any] | None:
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        while True:
+            screen = _render_reports_screen(state).replace("\n", "\r\n")
+            sys.stdout.write("\x1b[2J\x1b[H" + screen + "\r\n")
+            sys.stdout.flush()
+            key = _read_picker_key(fd)
+            action, selected = state.handle_key(key)
+            if action == "quit":
+                return None
+            if action == "open":
+                return selected
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        sys.stdout.write("\x1b[2J\x1b[H")
+        sys.stdout.flush()
+
+
 def _open_session(
     info: dict[str, Any],
     file_path: Path,
@@ -248,10 +480,10 @@ def _open_session(
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {"path": str(file_path)}
     if include_dialog:
+        payload["project"] = str(_detect_project_root(file_path))
         detected = _detect_dialog()
         if detected is not None:
             tool, conv_id = detected
-            payload["project"] = str(_detect_project_root(file_path))
             payload["tool"] = tool
             payload["conversation_id"] = conv_id
     status, data = _http_json(
@@ -365,8 +597,7 @@ def _format_poll_output(data: dict[str, Any], file_path: Path) -> str:
     return "\n".join(lines)
 
 
-def _cmd_open(args: argparse.Namespace) -> int:
-    file_path = _resolve_existing_file(args.file)
+def _open_and_show(file_path: Path, *, no_browser: bool, force_open: bool) -> int:
     info = _ensure_daemon()
     session_data = _open_session(info, file_path, True)
     url = session_data["url"]
@@ -379,7 +610,7 @@ def _cmd_open(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001 - Skill sync must not prevent review.
         print(f"warning: skill sync skipped: {exc}", file=sys.stderr)
 
-    if not args.no_browser and (args.force_open or not has_viewers):
+    if not no_browser and (force_open or not has_viewers):
         webbrowser.open(url)
 
     print(
@@ -392,6 +623,67 @@ def _cmd_open(args: argparse.Namespace) -> int:
             ]
         )
     )
+    return 0
+
+
+def _cmd_open(args: argparse.Namespace) -> int:
+    file_path = _resolve_existing_file(args.file)
+    return _open_and_show(file_path, no_browser=args.no_browser, force_open=args.force_open)
+
+
+def _cmd_path(args: argparse.Namespace) -> int:
+    target = _default_report_path(args.name)
+    if args.mkdir:
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    print(target)
+    return 0
+
+
+def _cmd_reports(args: argparse.Namespace) -> int:
+    from spotter.history import History
+
+    if args.limit <= 0:
+        print(f"error: invalid limit: {args.limit}", file=sys.stderr)
+        return 1
+
+    home = ensure_private_home(_spotter_home())
+    history = History(home)
+    current_project = str(_detect_project_root(home / "reports" / "placeholder.html"))
+    interactive = not args.no_interactive and not args.json and sys.stdin.isatty() and sys.stdout.isatty()
+
+    if interactive:
+        all_reports = history.list_reports(project=None, query=None, limit=max(args.limit, 200))
+        state = _ReportsPickerState(
+            all_reports,
+            current_project=current_project,
+            show_all=args.all,
+            query=args.query or "",
+        )
+        selected = _run_reports_picker(state)
+        if selected is None:
+            return 0
+        target = Path(selected["path"])
+        if not target.is_file():
+            print(f"error: file not found: {target}", file=sys.stderr)
+            return 1
+        return _open_and_show(target, no_browser=False, force_open=False)
+
+    reports = history.list_reports(
+        project=None if args.all else current_project,
+        query=args.query,
+        limit=args.limit,
+    )
+    if args.json:
+        print(json.dumps({"reports": reports}, ensure_ascii=False, indent=2))
+        return 0
+    if not reports:
+        if not args.all and not args.query:
+            print("No reports found for this project. Run `spotter reports --all` to list all projects.")
+        else:
+            print("No reports found.")
+        return 0
+    for report in reports:
+        print(_format_report_row(report))
     return 0
 
 
@@ -626,6 +918,19 @@ def build_parser() -> argparse.ArgumentParser:
     say_p.add_argument("file", help="Path to the HTML file")
     say_p.add_argument("message", help="Status message to display")
     say_p.set_defaults(func=_cmd_say)
+
+    reports_p = subparsers.add_parser("reports", help="List, search, and open saved reports")
+    reports_p.add_argument("--all", action="store_true", help="Show reports across all projects")
+    reports_p.add_argument("-q", "--query", default="", help="Filter reports by title, path, or project")
+    reports_p.add_argument("--limit", type=int, default=50, help="Maximum reports to show (default: 50)")
+    reports_p.add_argument("--json", action="store_true", help="Output raw JSON response")
+    reports_p.add_argument("--no-interactive", action="store_true", help="Print list without interactive picker")
+    reports_p.set_defaults(func=_cmd_reports)
+
+    path_p = subparsers.add_parser("path", help="Print the default ~/.spotter/reports/ path for a new report")
+    path_p.add_argument("name", help="Report name (e.g. plan or architecture-review)")
+    path_p.add_argument("--mkdir", action="store_true", help="Create the report directory")
+    path_p.set_defaults(func=_cmd_path)
 
     stop_p = subparsers.add_parser("stop", help="Stop the background Spotter daemon")
     stop_p.set_defaults(func=_cmd_stop)
