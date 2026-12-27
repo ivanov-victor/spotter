@@ -939,6 +939,8 @@
       let agentMessages = Array.isArray(boot.agentMessages) ? boot.agentMessages.slice() : [];
       let sentHistory = Array.isArray(boot.sentHistory) ? boot.sentHistory.slice() : [];
       let pendingIds = new Set(Array.isArray(boot.pendingIds) ? boot.pendingIds : []);
+      let deliveredIds = new Set();
+      let staleIds = new Set();
       let clearedThrough = 0;
 
       const iframe = document.getElementById("artifact");
@@ -1067,10 +1069,28 @@
         clearedThrough = through;
         agentMessages = agentMessages.filter(item => item.id > through);
         sentHistory = sentHistory.filter(item => item.id > through);
-        for (const id of Array.from(pendingIds)) {
-          if (id <= through) pendingIds.delete(id);
+        for (const set of [pendingIds, deliveredIds, staleIds]) {
+          for (const id of Array.from(set)) {
+            if (id <= through) set.delete(id);
+          }
         }
         renderActivity();
+      }
+
+      function recordSubmittedBatch(batch) {
+        if (!batch || (clearedThrough && batch.id <= clearedThrough)) return;
+        if (batch.id !== undefined && staleIds.has(batch.id)) {
+          batch.stale = true;
+        }
+        sentHistory.push(batch);
+        if (
+          batch.id !== undefined &&
+          !deliveredIds.has(batch.id) &&
+          !staleIds.has(batch.id)
+        ) {
+          pendingIds.add(batch.id);
+        }
+        activityCollapsed = false;
       }
 
       function renderActivity() {
@@ -1140,11 +1160,7 @@
                     };
                     if (displayedRevision) resendPayload.revision = displayedRevision;
                     const res = await apiPost("feedback", resendPayload);
-                    if (res.batch && (!clearedThrough || res.batch.id > clearedThrough)) {
-                      sentHistory.push(res.batch);
-                      if (res.batch.id !== undefined) pendingIds.add(res.batch.id);
-                      activityCollapsed = false;
-                    }
+                    recordSubmittedBatch(res.batch);
                     renderActivity();
                     showToast(t("sentToast"), false);
                   } catch (err) {
@@ -1492,11 +1508,7 @@
             approvedAwaitingReload = getActiveChoices().length === 0;
             renderChoices();
           }
-          if (res.batch && (!clearedThrough || res.batch.id > clearedThrough)) {
-            sentHistory.push(res.batch);
-            if (res.batch.id !== undefined) pendingIds.add(res.batch.id);
-            activityCollapsed = false;
-          }
+          recordSubmittedBatch(res.batch);
           renderDrafts();
           renderActivity();
           postToIframe({ type: "spotter:highlight", selector: null, scrollIntoView: false });
@@ -1789,7 +1801,10 @@
         try {
           const ids = JSON.parse(ev.data)?.ids;
           if (Array.isArray(ids)) {
-            for (const id of ids) pendingIds.delete(id);
+            for (const id of ids) {
+              deliveredIds.add(id);
+              pendingIds.delete(id);
+            }
           }
         } catch (_) {}
       });
@@ -1799,7 +1814,10 @@
           if (!Array.isArray(ids) || ids.length === 0) return;
           const staleSet = new Set(ids);
           let changed = false;
-          for (const id of staleSet) pendingIds.delete(id);
+          for (const id of staleSet) {
+            staleIds.add(id);
+            pendingIds.delete(id);
+          }
           for (const item of sentHistory) {
             if (staleSet.has(item.id) && !item.stale) {
               item.stale = true;

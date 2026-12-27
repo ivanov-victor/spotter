@@ -548,3 +548,15 @@ def test_scoped_history_clear_preserves_newer_messages(tmp_path):
         polled = poll(client, url)
         assert polled["status"] == "feedback"
         assert polled["general_message"] == "second"
+
+
+def test_deleted_file_does_not_deliver_revision_bound_feedback(tmp_path):
+    path = tmp_path / "plan.html"
+    path.write_text("<p>V1</p>")
+    with server() as client:
+        url, _ = open_page(client, path)
+        client.post(
+            url + "/feedback", json={"general_message": "for deleted"}
+        ).raise_for_status()
+        path.unlink()
+        assert poll(client, url)["status"] == "waiting"

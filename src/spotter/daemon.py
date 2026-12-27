@@ -876,17 +876,16 @@ def create_app(
         if actions:
             # Re-check artifact revision right before committing delivery.
             latest_revision = _artifact_revision(session.file_path)
-            if latest_revision != current_revision:
+            if not latest_revision:
+                actions = [ev for ev in actions if not ev.revision]
+            elif latest_revision != current_revision:
                 current_revision = latest_revision
-                if current_revision:
-                    await _expire_stale_locked(session, current_revision)
-                    actions = [
-                        ev
-                        for ev in actions
-                        if not ev.revision or ev.revision == current_revision
-                    ]
-                else:
-                    actions = [ev for ev in actions if not ev.revision]
+                await _expire_stale_locked(session, current_revision)
+                actions = [
+                    ev
+                    for ev in actions
+                    if not ev.revision or ev.revision == current_revision
+                ]
 
         if actions:
             last = actions[-1]
@@ -978,10 +977,10 @@ def create_app(
                         continue
                     session.last_mtime_ns = stat_result.st_mtime_ns
                     session.last_size = stat_result.st_size
-                    current_revision = _artifact_revision(session.file_path)
-                    if current_revision:
-                        with contextlib.suppress(sqlite3.Error):
-                            async with session.history_lock:
+                    with contextlib.suppress(sqlite3.Error):
+                        async with session.history_lock:
+                            current_revision = _artifact_revision(session.file_path)
+                            if current_revision:
                                 await _expire_stale_locked(session, current_revision)
                     _broadcast(
                         session,
@@ -1112,9 +1111,9 @@ def create_app(
                 session.had_viewer = False
             session.pending_close = False
             if changed:
-                current_revision = _artifact_revision(session.file_path)
-                if current_revision:
-                    async with session.history_lock:
+                async with session.history_lock:
+                    current_revision = _artifact_revision(session.file_path)
+                    if current_revision:
                         await _expire_stale_locked(session, current_revision)
             if changed and session.sse_queues:
                 _broadcast(
