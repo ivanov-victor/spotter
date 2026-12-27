@@ -58,7 +58,7 @@ def test_detect_dialog_codex_agy_and_terminal() -> None:
     ) == ("codex", "codex-1")
 
 
-def test_detect_project_root_finds_git_root_or_cwd(tmp_path: Path) -> None:
+def test_detect_project_root_finds_git_root_or_cwd(tmp_path: Path, monkeypatch) -> None:
     repo = tmp_path / "repo"
     nested = repo / "src" / "sub"
     nested.mkdir(parents=True)
@@ -66,15 +66,33 @@ def test_detect_project_root_finds_git_root_or_cwd(tmp_path: Path) -> None:
     artifact = nested / "plan.html"
     assert cli._detect_project_root(artifact, cwd=nested) == repo.resolve()
 
+    # Opening repo B's report from repo A prefers repo B's git root.
+    repo_b = tmp_path / "repo_b"
+    repo_b_docs = repo_b / "docs"
+    repo_b_docs.mkdir(parents=True)
+    (repo_b / ".git").mkdir()
+    artifact_b = repo_b_docs / "plan.html"
+    assert cli._detect_project_root(artifact_b, cwd=nested) == repo_b.resolve()
+
+    # Reports stored under SPOTTER_HOME/artifacts ignore any git repo above SPOTTER_HOME
+    # and resolve project from cwd.
+    fake_root = tmp_path / "home_repo"
+    (fake_root / ".git").mkdir(parents=True)
+    spotter_home = fake_root / ".spotter"
+    artifact_central = spotter_home / "artifacts" / "demo" / "plan.html"
+    artifact_central.parent.mkdir(parents=True)
+    monkeypatch.setenv("SPOTTER_HOME", str(spotter_home))
+    assert cli._detect_project_root(artifact_central, cwd=nested) == repo.resolve()
+
     worktree = tmp_path / "worktree"
     worktree_sub = worktree / "nested"
     worktree_sub.mkdir(parents=True)
     (worktree / ".git").write_text("gitdir: /some/path\n", encoding="utf-8")
-    assert cli._detect_project_root(artifact, cwd=worktree_sub) == worktree.resolve()
+    assert cli._detect_project_root(artifact_central, cwd=worktree_sub) == worktree.resolve()
 
     plain = tmp_path / "plain"
     plain.mkdir()
-    assert cli._detect_project_root(artifact, cwd=plain) == plain.resolve()
+    assert cli._detect_project_root(artifact_central, cwd=plain) == plain.resolve()
 
 
 def test_open_links_codex_agy_and_terminal_without_duplicates(tmp_path: Path) -> None:

@@ -223,12 +223,22 @@ def _detect_dialog(environ: Mapping[str, str] | None = None) -> tuple[str, str] 
     return None
 
 
-def _detect_project_root(file_path: Path, cwd: Path | None = None) -> Path:
-    start = (cwd if cwd is not None else Path.cwd()).resolve()
+def _find_git_root(start: Path) -> Path | None:
     for candidate in (start, *start.parents):
         if (candidate / ".git").exists():
             return candidate
-    return start
+    return None
+
+
+def _detect_project_root(file_path: Path, cwd: Path | None = None) -> Path:
+    resolved_file = file_path.expanduser().resolve()
+    home = _spotter_home().expanduser().resolve()
+    if not resolved_file.is_relative_to(home):
+        file_root = _find_git_root(resolved_file.parent)
+        if file_root is not None:
+            return file_root
+    start = (cwd if cwd is not None else Path.cwd()).resolve()
+    return _find_git_root(start) or start
 
 
 def _open_session(
