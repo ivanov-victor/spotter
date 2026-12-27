@@ -1192,23 +1192,24 @@ def create_app(
                     },
                 )
 
-        report_title = await asyncio.to_thread(_read_html_title, resolved)
+        if not req.restore:
+            report_title = await asyncio.to_thread(_read_html_title, resolved)
 
-        async with session.history_lock:
-            await run_history(
-                History.register_report,
-                session,
-                title=report_title,
-                project=project,
-            )
-            if req.tool and conversation_id:
+            async with session.history_lock:
                 await run_history(
-                    History.link_dialog,
+                    History.register_report,
                     session,
+                    title=report_title,
                     project=project,
-                    tool=req.tool,
-                    conversation_id=conversation_id,
                 )
+                if req.tool and conversation_id:
+                    await run_history(
+                        History.link_dialog,
+                        session,
+                        project=project,
+                        tool=req.tool,
+                        conversation_id=conversation_id,
+                    )
 
         _prune_launch_keys()
         launch_key = secrets.token_urlsafe(32)

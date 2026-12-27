@@ -257,9 +257,11 @@ def _sanitize_terminal_text(raw: str) -> str:
 
 
 def _slugify(raw: str, *, default: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")[:40].strip("-")
+    full_slug = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")
+    truncated = len(full_slug) > 40
+    slug = full_slug[:40].strip("-")
     has_non_ascii_alnum = any(ch.isalnum() and not ch.isascii() for ch in raw)
-    if slug and has_non_ascii_alnum:
+    if slug and (has_non_ascii_alnum or truncated):
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:4]
         return f"{slug[:35].strip('-')}-{digest}"
     if slug:
@@ -421,11 +423,28 @@ def _format_report_row(report: dict[str, Any]) -> str:
     return f"{title}{missing}  ·  {proj_name}  ·  {tool}  ·  {stamp}\n    {short_path}"
 
 
+def _truncate_terminal_line(text: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    if len(text) <= width:
+        return text
+    if width == 1:
+        return "…"
+    return text[: width - 1] + "…"
+
+
 def _render_reports_screen(
-    state: _ReportsPickerState, *, max_lines: int | None = None
+    state: _ReportsPickerState,
+    *,
+    max_lines: int | None = None,
+    max_cols: int | None = None,
 ) -> str:
     items = state.visible_reports()
     state._clamp(len(items))
+    term_size = shutil.get_terminal_size((80, 24))
+    term_lines = max_lines if max_lines is not None else term_size.lines
+    term_cols = max_cols if max_cols is not None else term_size.columns
+    line_width = max(1, term_cols - 1)
     proj_label = _sanitize_terminal_text(Path(state.current_project).name or state.current_project)
     scope = "All projects" if state.show_all else f"Project: {proj_label}"
     safe_query = _sanitize_terminal_text(state.query)
@@ -440,9 +459,8 @@ def _render_reports_screen(
     if not items:
         hint = "No reports match." if state.show_all or state.query else "No reports in this project yet. Press 'a' or Tab to view all projects."
         lines.append(f"  {hint}")
-        return "\n".join(lines)
+        return "\n".join(_truncate_terminal_line(line, line_width) for line in lines)
 
-    term_lines = max_lines if max_lines is not None else shutil.get_terminal_size((80, 24)).lines
     page_size = max(1, (term_lines - 4) // 2)
     if len(items) > page_size:
         start = max(0, min(state.selected_index - page_size // 2, len(items) - page_size))
@@ -460,7 +478,7 @@ def _render_reports_screen(
 
     if len(items) > page_size:
         lines.append(f"  Showing {start + 1}-{end} of {len(items)}")
-    return "\n".join(lines)
+    return "\n".join(_truncate_terminal_line(line, line_width) for line in lines)
 
 
 def _read_picker_key(fd: int) -> str:
@@ -520,10 +538,18 @@ def _open_session(
     info: dict[str, Any],
     file_path: Path,
     include_dialog: bool = False,
+    project_override: str | None = None,
+    restore: bool = False,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {"path": str(file_path)}
+    if restore:
+        payload["restore"] = True
     if include_dialog:
-        payload["project"] = str(_detect_project_root(file_path))
+        payload["project"] = (
+            project_override.strip()
+            if (project_override and project_override.strip())
+            else str(_detect_project_root(file_path))
+        )
         detected = _detect_dialog()
         if detected is not None:
             tool, conv_id = detected
@@ -640,9 +666,15 @@ def _format_poll_output(data: dict[str, Any], file_path: Path) -> str:
     return "\n".join(lines)
 
 
-def _open_and_show(file_path: Path, *, no_browser: bool, force_open: bool) -> int:
+def _open_and_show(
+    file_path: Path,
+    *,
+    no_browser: bool,
+    force_open: bool,
+    project: str | None = None,
+) -> int:
     info = _ensure_daemon()
-    session_data = _open_session(info, file_path, True)
+    session_data = _open_session(info, file_path, True, project)
     url = session_data["url"]
     has_viewers = bool(session_data.get("has_active_viewers"))
 
@@ -710,7 +742,12 @@ def _cmd_reports(args: argparse.Namespace) -> int:
         if not target.is_file():
             print(f"error: file not found: {target}", file=sys.stderr)
             return 1
-        return _open_and_show(target, no_browser=False, force_open=False)
+        return _open_and_show(
+            target,
+            no_browser=False,
+            force_open=False,
+            project=selected.get("project") or None,
+        )
 
     reports = history.list_reports(
         project=None if args.all else current_project,
@@ -745,7 +782,7 @@ def _cmd_poll(args: argparse.Namespace) -> int:
 
     status, data = _http_json("GET", poll_url, token=info["token"], timeout=http_timeout)
     if status == 404:
-        _open_session(info, file_path)
+        _open_session(info, file_path, False, None, True)
         status, data = _http_json("GET", poll_url, token=info["token"], timeout=http_timeout)
 
     if status != 200:
@@ -808,7 +845,7 @@ def _cmd_say(args: argparse.Namespace) -> int:
         timeout=5.0,
     )
     if status == 404:
-        _open_session(info, file_path)
+        _open_session(info, file_path, False, None, True)
         status, data = _http_json(
             "POST",
             say_url,

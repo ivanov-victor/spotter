@@ -66,6 +66,17 @@ def test_default_report_path_distinguishes_same_name_projects(tmp_path: Path, mo
     assert mixed_a.is_relative_to(home / "reports")
     assert mixed_b.is_relative_to(home / "reports")
 
+    # Long ASCII names sharing the first 40 characters do not collide.
+    long_a = cli._default_report_path(
+        "migration-plan-for-billing-service-part-1", project_root=repo_a, home=home
+    )
+    long_b = cli._default_report_path(
+        "migration-plan-for-billing-service-part-2", project_root=repo_a, home=home
+    )
+    assert long_a != long_b
+    assert long_a.is_relative_to(home / "reports")
+    assert long_b.is_relative_to(home / "reports")
+
 
 def test_open_registers_reports_and_filters_by_project_and_title(tmp_path: Path) -> None:
     proj_a = tmp_path / "spotter"
@@ -285,11 +296,124 @@ def test_list_reports_limit_none_returns_all(tmp_path: Path) -> None:
     for i in range(5):
         p = tmp_path / f"r{i}.html"
         p.write_text(f"<title>R{i}</title>", encoding="utf-8")
+        session = SessionState(session_id=cli._compute_session_id(p), file_path=p)
         history.register_report(
-            SessionState(session_id=cli._compute_session_id(p), file_path=p),
+            session,
             title=f"R{i}",
             project="/p/spotter",
             now=float(i),
         )
+        history.link_dialog(
+            session,
+            project="/p/spotter",
+            tool="codex",
+            conversation_id=f"conv-{i}",
+            now=float(i),
+        )
     assert len(history.list_reports(limit=None)) == 5
     assert len(history.list_reports(limit=2)) == 2
+    assert history.list_reports(limit=0) == []
+    newest = history.list_reports(limit=1)
+    assert len(newest) == 1
+    assert newest[0]["title"] == "R4"
+    assert newest[0]["tool"] == "codex"
+    assert newest[0]["dialogs"][0]["conversation_id"] == "conv-4"
+
+
+def test_restore_open_does_not_touch_report_catalog(tmp_path: Path) -> None:
+    proj_a = tmp_path / "proj_a"
+    proj_a.mkdir()
+    file_a = proj_a / "a.html"
+    file_b = proj_a / "b.html"
+    file_a.write_text("<title>Report A</title>", encoding="utf-8")
+    file_b.write_text("<title>Report B</title>", encoding="utf-8")
+
+    with server() as client:
+        client.post(
+            "/api/sessions/open",
+            json={"path": str(file_a), "project": str(proj_a)},
+        ).raise_for_status()
+        before = client.get("/api/reports", params={"project": str(proj_a)}).raise_for_status().json()["reports"]
+        assert len(before) == 1
+        original_ts = before[0]["last_opened_at"]
+
+        # Restoring an existing report must not bump last_opened_at.
+        client.post(
+            "/api/sessions/open",
+            json={"path": str(file_a), "restore": True},
+        ).raise_for_status()
+        after = client.get("/api/reports", params={"project": str(proj_a)}).raise_for_status().json()["reports"]
+        assert len(after) == 1
+        assert after[0]["last_opened_at"] == original_ts
+
+        # Restoring an unregistered report must not add it to the catalog.
+        client.post(
+            "/api/sessions/open",
+            json={"path": str(file_b), "restore": True},
+        ).raise_for_status()
+        all_reports = client.get("/api/reports").raise_for_status().json()["reports"]
+        assert [r["path"] for r in all_reports] == [str(file_a.resolve())]
+
+
+def test_reports_picker_open_preserves_selected_project(tmp_path: Path, monkeypatch) -> None:
+    home = tmp_path / "spotter_home"
+    monkeypatch.setenv("SPOTTER_HOME", str(home))
+    repo_a = tmp_path / "repo_a"
+    repo_b = tmp_path / "repo_b"
+    for repo in (repo_a, repo_b):
+        repo.mkdir()
+        (repo / ".git").mkdir()
+
+    report_b = cli._default_report_path("other-plan", project_root=repo_b, home=home)
+    report_b.parent.mkdir(parents=True, exist_ok=True)
+    report_b.write_text("<title>Other Plan</title>", encoding="utf-8")
+
+    from spotter.models import SessionState
+
+    History(home).register_report(
+        SessionState(session_id=cli._compute_session_id(report_b), file_path=report_b),
+        title="Other Plan",
+        project=str(repo_b.resolve()),
+        now=100.0,
+    )
+
+    captured: list[dict] = []
+
+    def fake_http(method, url, *, token=None, payload=None, timeout=5.0):
+        captured.append({"method": method, "url": url, "payload": payload})
+        return 200, {"url": "http://127.0.0.1:8077/view/x", "has_active_viewers": True}
+
+    monkeypatch.chdir(repo_a)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(
+        cli,
+        "_run_reports_picker",
+        lambda _state: {"path": str(report_b), "project": str(repo_b.resolve())},
+    )
+    monkeypatch.setattr(
+        cli, "_ensure_daemon", lambda: {"host": "127.0.0.1", "port": 8077, "token": "tok"}
+    )
+    monkeypatch.setattr(cli, "_http_json", fake_http)
+    monkeypatch.setattr(cli.webbrowser, "open", lambda _url: True)
+
+    assert cli.main(["reports", "--all"]) == 0
+    assert len(captured) == 1
+    assert captured[0]["payload"]["project"] == str(repo_b.resolve())
+
+
+def test_render_reports_screen_clips_long_lines_to_terminal_width() -> None:
+    report = {
+        "title": "Very Long Report Title " * 7,
+        "project": "/p/" + ("project-" * 10),
+        "path": "/p/" + ("nested/" * 22) + "report.html",
+        "tool": "codex",
+        "exists": True,
+        "last_opened_at": 100.0,
+    }
+    state = cli._ReportsPickerState([report], current_project=report["project"], show_all=True)
+    screen = cli._render_reports_screen(state, max_lines=10, max_cols=40)
+    lines = screen.splitlines()
+    assert len(lines) <= 10
+    assert all(len(line) <= 39 for line in lines)
+    assert any("…" in line for line in lines)

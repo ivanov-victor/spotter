@@ -18,6 +18,7 @@ class OpenSessionRequest(BaseModel):
     project: str | None = None
     tool: Literal["codex", "agy"] | None = None
     conversation_id: str | None = None
+    restore: bool = False
 
 
 class HistoryRequest(BaseModel):

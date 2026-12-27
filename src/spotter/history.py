@@ -419,22 +419,25 @@ class History:
         clean_project = (project or "").strip()
         needle = (query or "").strip().casefold()
         cap = None if limit is None else max(0, int(limit))
+        if cap == 0:
+            return []
         with self.connect() as db:
+            sql = (
+                "SELECT id, path, session_id, title, project, created_at, last_opened_at "
+                "FROM reports"
+            )
+            params: list[object] = []
             if clean_project:
-                rows = db.execute(
-                    "SELECT id, path, session_id, title, project, created_at, last_opened_at "
-                    "FROM reports WHERE project=? "
-                    "ORDER BY last_opened_at DESC, id DESC",
-                    (clean_project,),
-                ).fetchall()
-            else:
-                rows = db.execute(
-                    "SELECT id, path, session_id, title, project, created_at, last_opened_at "
-                    "FROM reports ORDER BY last_opened_at DESC, id DESC"
-                ).fetchall()
+                sql += " WHERE project=?"
+                params.append(clean_project)
+            sql += " ORDER BY last_opened_at DESC, id DESC"
+            if not needle and cap is not None:
+                sql += " LIMIT ?"
+                params.append(cap)
 
+            cursor = db.execute(sql, params)
             matched = []
-            for row in rows:
+            for row in cursor:
                 row_id, path_str, sid, title, row_project, created_at, last_opened_at = row
                 if needle and not (
                     needle in title.casefold()
@@ -450,36 +453,41 @@ class History:
 
             dialogs_by_key: dict[tuple[str, str], list[dict]] = {}
             if matched:
-                dialog_rows = db.execute(
-                    "SELECT id, path, session_id, project, tool, conversation_id, "
-                    "is_creator, created_at, last_opened_at "
-                    "FROM report_dialogs "
-                    "ORDER BY is_creator DESC, last_opened_at DESC, id DESC"
-                ).fetchall()
-                for (
-                    d_id,
-                    d_path,
-                    d_sid,
-                    d_project,
-                    d_tool,
-                    d_conv,
-                    d_creator,
-                    d_created,
-                    d_opened,
-                ) in dialog_rows:
-                    dialogs_by_key.setdefault((d_path, d_sid), []).append(
-                        {
-                            "id": d_id,
-                            "path": d_path,
-                            "session_id": d_sid,
-                            "project": d_project,
-                            "tool": d_tool,
-                            "conversation_id": d_conv,
-                            "is_creator": bool(d_creator),
-                            "created_at": d_created,
-                            "last_opened_at": d_opened,
-                        }
-                    )
+                sids = list(dict.fromkeys(row[2] for row in matched))
+                for offset in range(0, len(sids), 500):
+                    chunk = sids[offset : offset + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    dialog_rows = db.execute(
+                        "SELECT id, path, session_id, project, tool, conversation_id, "
+                        "is_creator, created_at, last_opened_at "
+                        f"FROM report_dialogs WHERE session_id IN ({placeholders}) "
+                        "ORDER BY is_creator DESC, last_opened_at DESC, id DESC",
+                        chunk,
+                    ).fetchall()
+                    for (
+                        d_id,
+                        d_path,
+                        d_sid,
+                        d_project,
+                        d_tool,
+                        d_conv,
+                        d_creator,
+                        d_created,
+                        d_opened,
+                    ) in dialog_rows:
+                        dialogs_by_key.setdefault((d_path, d_sid), []).append(
+                            {
+                                "id": d_id,
+                                "path": d_path,
+                                "session_id": d_sid,
+                                "project": d_project,
+                                "tool": d_tool,
+                                "conversation_id": d_conv,
+                                "is_creator": bool(d_creator),
+                                "created_at": d_created,
+                                "last_opened_at": d_opened,
+                            }
+                        )
 
         results: list[dict] = []
         for row_id, path_str, sid, title, row_project, created_at, last_opened_at in matched:
