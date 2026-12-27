@@ -383,6 +383,7 @@ def test_reports_picker_open_preserves_selected_project(tmp_path: Path, monkeypa
         captured.append({"method": method, "url": url, "payload": payload})
         return 200, {"url": "http://127.0.0.1:8077/view/x", "has_active_viewers": True}
 
+    monkeypatch.setenv("CODEX_THREAD_ID", "caller-codex-99")
     monkeypatch.chdir(repo_a)
     monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
@@ -400,6 +401,8 @@ def test_reports_picker_open_preserves_selected_project(tmp_path: Path, monkeypa
     assert cli.main(["reports", "--all"]) == 0
     assert len(captured) == 1
     assert captured[0]["payload"]["project"] == str(repo_b.resolve())
+    assert "tool" not in captured[0]["payload"]
+    assert "conversation_id" not in captured[0]["payload"]
 
 
 def test_render_reports_screen_clips_long_lines_to_terminal_width() -> None:
@@ -568,7 +571,17 @@ def test_new_agy_dialog_from_codex_report_preserves_codex_resume(tmp_path: Path,
             return _Proc()
 
         monkeypatch.setattr(cli.subprocess, "run", fake_run)
-        monkeypatch.setattr(cli, "_open_and_show", lambda *_args, **_kwargs: 0)
+        open_payloads: list[dict] = []
+
+        def fake_http(method, url, *, token=None, payload=None, timeout=5.0):
+            open_payloads.append({"method": method, "url": url, "payload": payload})
+            return 200, {"url": "http://127.0.0.1:8077/view/x", "has_active_viewers": True}
+
+        monkeypatch.setattr(
+            cli, "_ensure_daemon", lambda: {"host": "127.0.0.1", "port": 8077, "token": "tok"}
+        )
+        monkeypatch.setattr(cli, "_http_json", fake_http)
+        monkeypatch.setattr(cli.webbrowser, "open", lambda _url: True)
         monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
         monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
         monkeypatch.setattr(
@@ -581,6 +594,10 @@ def test_new_agy_dialog_from_codex_report_preserves_codex_resume(tmp_path: Path,
         )
 
         assert cli.main(["reports"]) == 0
+        assert len(open_payloads) == 1
+        assert open_payloads[0]["payload"]["project"] == str(repo.resolve())
+        assert "tool" not in open_payloads[0]["payload"]
+        assert "conversation_id" not in open_payloads[0]["payload"]
         assert len(launched) == 1
         cmd = launched[0]["cmd"]
         assert cmd[:2] == ["agy", "--prompt-interactive"]
@@ -674,3 +691,81 @@ def test_list_reports_handles_permission_error_on_is_file(tmp_path: Path, monkey
     items = history.list_reports(limit=None)
     assert len(items) == 1
     assert items[0]["exists"] is False
+
+
+def test_invalid_stored_conversation_id_falls_back_to_new_dialog(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    report = tmp_path / "plan.html"
+    report.write_text("<title>Plan</title>", encoding="utf-8")
+    bad_report = {
+        "title": "Plan",
+        "project": str(tmp_path),
+        "path": str(report),
+        "tool": "codex",
+        "dialogs": [
+            {"tool": "codex", "conversation_id": "--exec", "is_creator": True, "last_opened_at": 100.0},
+            {"tool": "agy", "conversation_id": "bad\nid", "is_creator": False, "last_opened_at": 90.0},
+        ],
+        "exists": True,
+        "last_opened_at": 100.0,
+    }
+    assert cli._valid_dialogs(bad_report) == []
+
+    state = cli._ReportsPickerState([bad_report], current_project=str(tmp_path))
+    action, _ = state.handle_key("r")
+    assert action == "continue"
+    assert state.mode == "choose_tool"
+    assert "No linked dialog" in cli._render_reports_screen(state)
+
+    # Even direct resume action with an invalid stored ID falls back cleanly instead of raising.
+    calls: list[list[str]] = []
+    monkeypatch.setattr(cli, "_open_and_show", lambda *_args, **_kwargs: 0)
+    monkeypatch.setattr(cli, "_launch_agent_cli", lambda cmd, *, cwd: calls.append(cmd) or 0)
+    monkeypatch.setattr(cli, "_prompt_fallback_new_dialog", lambda: "agy")
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    payload = {
+        "report": bad_report,
+        "dialog": {"tool": "codex", "conversation_id": "--exec", "project": str(tmp_path)},
+    }
+    assert cli._handle_report_action("resume", payload) == 0
+    assert calls == [["agy", "--prompt-interactive", f"Work on this Spotter HTML report: {report}"]]
+    assert "Invalid conversation ID" in capsys.readouterr().err
+
+
+def test_missing_project_dir_does_not_launch_agent_in_wrong_cwd(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    repo_a = tmp_path / "repo_a"
+    repo_a.mkdir()
+    deleted_repo = tmp_path / "deleted_repo"
+    report = tmp_path / "plan.html"
+    report.write_text("<title>Plan</title>", encoding="utf-8")
+
+    opened: list[Path] = []
+    monkeypatch.chdir(repo_a)
+    monkeypatch.setattr(cli, "_open_and_show", lambda path, **_kwargs: opened.append(path) or 0)
+    monkeypatch.setattr(
+        cli.subprocess,
+        "run",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("agent CLI must not launch")),
+    )
+
+    for action, payload in (
+        (
+            "resume",
+            {
+                "report": {"path": str(report), "project": str(deleted_repo)},
+                "dialog": {"tool": "codex", "conversation_id": "codex-1", "project": str(deleted_repo)},
+            },
+        ),
+        (
+            "new_dialog",
+            {"report": {"path": str(report), "project": str(deleted_repo)}, "tool": "agy"},
+        ),
+    ):
+        assert cli._handle_report_action(action, payload) == 1
+        err = capsys.readouterr().err
+        assert "project directory not found" in err
+        assert "remains open in the browser" in err
+    assert opened == [report, report]

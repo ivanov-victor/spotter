@@ -332,23 +332,32 @@ def _clean_agent_launch_env() -> dict[str, str]:
     return env
 
 
-def _resolve_launch_cwd(project: str | None) -> Path:
-    if project:
-        candidate = Path(project)
-        try:
-            if candidate.is_dir():
-                return candidate
-        except OSError:
-            pass
-    return Path.cwd()
+def _resolve_launch_cwd(project: str | None) -> Path | None:
+    clean = (project or "").strip()
+    if not clean:
+        return Path.cwd()
+    candidate = Path(clean)
+    try:
+        if candidate.is_dir():
+            return candidate
+    except OSError:
+        pass
+    return None
+
+
+def _is_valid_conversation_id(conversation_id: str) -> bool:
+    cid = conversation_id.strip()
+    return bool(cid) and not cid.startswith("-") and not any(
+        ord(ch) < 32 or ord(ch) == 127 for ch in cid
+    )
 
 
 def _valid_dialogs(report: dict[str, Any]) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     for dialog in report.get("dialogs") or []:
         tool = dialog.get("tool")
-        conv_id = (dialog.get("conversation_id") or "").strip()
-        if tool in ("codex", "agy") and conv_id:
+        conv_id = str(dialog.get("conversation_id") or "")
+        if tool in ("codex", "agy") and _is_valid_conversation_id(conv_id):
             result.append(dialog)
     return result
 
@@ -356,9 +365,9 @@ def _valid_dialogs(report: dict[str, Any]) -> list[dict[str, Any]]:
 def _build_resume_command(tool: str, conversation_id: str) -> list[str]:
     if tool not in ("codex", "agy"):
         raise ValueError(f"Unsupported agent tool: {tool}")
-    cid = conversation_id.strip()
-    if not cid or cid.startswith("-") or any(ord(ch) < 32 or ord(ch) == 127 for ch in cid):
+    if not _is_valid_conversation_id(conversation_id):
         raise ValueError(f"Invalid conversation ID: {conversation_id!r}")
+    cid = conversation_id.strip()
     if tool == "codex":
         return ["codex", "resume", cid]
     return ["agy", "--conversation", cid]
@@ -784,12 +793,13 @@ def _open_session(
     payload: dict[str, Any] = {"path": str(file_path)}
     if restore:
         payload["restore"] = True
-    if include_dialog:
+    else:
         payload["project"] = (
             project_override.strip()
             if (project_override and project_override.strip())
             else str(_detect_project_root(file_path))
         )
+    if include_dialog:
         detected = _detect_dialog()
         if detected is not None:
             tool, conv_id = detected
@@ -912,9 +922,10 @@ def _open_and_show(
     no_browser: bool,
     force_open: bool,
     project: str | None = None,
+    link_dialog: bool = True,
 ) -> int:
     info = _ensure_daemon()
-    session_data = _open_session(info, file_path, True, project)
+    session_data = _open_session(info, file_path, link_dialog, project)
     url = session_data["url"]
     has_viewers = bool(session_data.get("has_active_viewers"))
 
@@ -965,6 +976,7 @@ def _handle_report_action(action: str, payload: dict[str, Any]) -> int:
             no_browser=False,
             force_open=False,
             project=payload.get("project") or None,
+            link_dialog=False,
         )
 
     if action == "resume":
@@ -975,11 +987,29 @@ def _handle_report_action(action: str, payload: dict[str, Any]) -> int:
             print(f"error: file not found: {target}", file=sys.stderr)
             return 1
         project = report.get("project") or dialog.get("project") or None
-        _open_and_show(target, no_browser=False, force_open=False, project=project)
+        _open_and_show(
+            target,
+            no_browser=False,
+            force_open=False,
+            project=project,
+            link_dialog=False,
+        )
         tool = dialog["tool"]
-        cmd = _build_resume_command(tool, dialog["conversation_id"])
-        cwd = _resolve_launch_cwd(dialog.get("project") or report.get("project"))
-        rc = _launch_agent_cli(cmd, cwd=cwd)
+        launch_project = dialog.get("project") or report.get("project") or None
+        cwd = _resolve_launch_cwd(launch_project)
+        if cwd is None:
+            print(
+                f"error: project directory not found or inaccessible: {launch_project}; "
+                "report remains open in the browser.",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            cmd = _build_resume_command(tool, dialog["conversation_id"])
+            rc = _launch_agent_cli(cmd, cwd=cwd)
+        except ValueError as exc:
+            print(f"warning: {exc}", file=sys.stderr)
+            rc = 1
         if rc == 0:
             return 0
         print(
@@ -989,8 +1019,17 @@ def _handle_report_action(action: str, payload: dict[str, Any]) -> int:
         interactive_fallback = sys.stdin.isatty()
         fallback_tool = _prompt_fallback_new_dialog()
         if fallback_tool is not None:
+            fallback_project = report.get("project") or None
+            fallback_cwd = _resolve_launch_cwd(fallback_project)
+            if fallback_cwd is None:
+                print(
+                    f"error: project directory not found or inaccessible: {fallback_project}; "
+                    "report remains open in the browser.",
+                    file=sys.stderr,
+                )
+                return 1
             new_cmd = _build_new_dialog_command(fallback_tool, target)
-            return _launch_agent_cli(new_cmd, cwd=_resolve_launch_cwd(report.get("project")))
+            return _launch_agent_cli(new_cmd, cwd=fallback_cwd)
         return 0 if interactive_fallback else rc
 
     if action == "new_dialog":
@@ -1000,14 +1039,24 @@ def _handle_report_action(action: str, payload: dict[str, Any]) -> int:
         if not _safe_is_file(target):
             print(f"error: file not found: {target}", file=sys.stderr)
             return 1
+        launch_project = report.get("project") or None
         _open_and_show(
             target,
             no_browser=False,
             force_open=False,
-            project=report.get("project") or None,
+            project=launch_project,
+            link_dialog=False,
         )
+        cwd = _resolve_launch_cwd(launch_project)
+        if cwd is None:
+            print(
+                f"error: project directory not found or inaccessible: {launch_project}; "
+                "report remains open in the browser.",
+                file=sys.stderr,
+            )
+            return 1
         cmd = _build_new_dialog_command(tool, target)
-        return _launch_agent_cli(cmd, cwd=_resolve_launch_cwd(report.get("project")))
+        return _launch_agent_cli(cmd, cwd=cwd)
 
     print(f"error: unknown report action: {action}", file=sys.stderr)
     return 1
