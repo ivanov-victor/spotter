@@ -38,6 +38,7 @@ from spotter.history import History
 from spotter.models import (
     AgentMessage,
     ApproveRequest,
+    ClearHistoryRequest,
     FeedbackRequest,
     HistoryRequest,
     OpenSessionRequest,
@@ -873,6 +874,21 @@ def create_app(
             return {"status": "disconnected", "file": str(session.file_path)}
 
         if actions:
+            # Re-check artifact revision right before committing delivery.
+            latest_revision = _artifact_revision(session.file_path)
+            if latest_revision != current_revision:
+                current_revision = latest_revision
+                if current_revision:
+                    await _expire_stale_locked(session, current_revision)
+                    actions = [
+                        ev
+                        for ev in actions
+                        if not ev.revision or ev.revision == current_revision
+                    ]
+                else:
+                    actions = [ev for ev in actions if not ev.revision]
+
+        if actions:
             last = actions[-1]
             result: dict[str, Any] = {
                 "status": "feedback",
@@ -1422,8 +1438,14 @@ def create_app(
         return await document_history(get_session_or_404(session_id), clear=False)
 
     @app.post("/api/sessions/{session_id}/history/clear", dependencies=[Depends(verify_viewer_api_auth)])
-    async def clear_history(session_id: str) -> dict[str, Any]:
-        return await document_history(get_session_or_404(session_id), clear=True)
+    async def clear_history(
+        session_id: str, req: ClearHistoryRequest | None = None
+    ) -> dict[str, Any]:
+        return await document_history(
+            get_session_or_404(session_id),
+            clear=True,
+            through=req.through if req is not None else None,
+        )
 
     @app.post("/api/history", dependencies=[Depends(verify_api_auth)])
     async def history_by_path(req: HistoryRequest) -> dict[str, Any]:
@@ -1437,16 +1459,21 @@ def create_app(
             session = SessionState(session_id=sid, file_path=path)
         return await document_history(session, clear=req.clear)
 
-    async def document_history(session: SessionState, *, clear: bool) -> dict[str, Any]:
+    async def document_history(
+        session: SessionState, *, clear: bool, through: int | None = None
+    ) -> dict[str, Any]:
         if not clear:
             entries = await run_history(History.entries, session)
             return {"file": str(session.file_path), "entries": entries}
         async with session.history_lock:
-            through, cleared_pending = await run_history(History.clear, session)
-            if not session.pending_close:
+            cleared_through, cleared_pending = await run_history(
+                History.clear, session, through=through
+            )
+            has_remaining = bool(await run_history(History.pending_ids, session))
+            if not session.pending_close and not has_remaining:
                 session.event_signal.clear()
-        _broadcast(session, "history_cleared", {"through": through})
-        return {"through": through, "cleared_pending": cleared_pending}
+        _broadcast(session, "history_cleared", {"through": cleared_through})
+        return {"through": cleared_through, "cleared_pending": cleared_pending}
 
     async def enqueue_batch(session: SessionState, batch: SentBatch) -> dict[str, Any]:
         async with session.history_lock:
@@ -1469,12 +1496,18 @@ def create_app(
         annotations = [item.model_dump() for item in req.annotations]
         if not general_message and not annotations:
             raise HTTPException(status_code=400, detail="Empty feedback batch")
+        revision = _artifact_revision(session.file_path)
+        if not revision or (req.revision is not None and req.revision != revision):
+            raise HTTPException(
+                status_code=409,
+                detail="Artifact changed. Review it again before sending feedback.",
+            )
 
         batch = SentBatch(
             kind="feedback",
             general_message=general_message,
             annotations=annotations,
-            revision=_artifact_revision(session.file_path) or None,
+            revision=revision,
         )
         return await enqueue_batch(session, batch)
 

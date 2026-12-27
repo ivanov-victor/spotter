@@ -199,16 +199,31 @@ class History:
         with self.connect() as db:
             db.executemany("UPDATE history SET pending=0 WHERE id=?", ids)
 
-    def clear(self, session: SessionState) -> tuple[int, int]:
+    def clear(
+        self, session: SessionState, *, through: int | None = None
+    ) -> tuple[int, int]:
         key = (str(session.file_path), session.session_id)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            last = db.execute(
-                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='history'), 0)"
-            ).fetchone()[0]
+            if through is None:
+                last = db.execute(
+                    "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='history'), 0)"
+                ).fetchone()[0]
+                cleared_pending = db.execute(
+                    "SELECT COUNT(*) FROM history WHERE path=? AND session_id=? AND pending=1",
+                    key,
+                ).fetchone()[0]
+                db.execute("DELETE FROM history WHERE path=? AND session_id=?", key)
+                return last, cleared_pending
+
+            limit = max(0, int(through))
             cleared_pending = db.execute(
-                "SELECT COUNT(*) FROM history WHERE path=? AND session_id=? AND pending=1",
-                key,
+                "SELECT COUNT(*) FROM history "
+                "WHERE path=? AND session_id=? AND pending=1 AND id<=?",
+                (*key, limit),
             ).fetchone()[0]
-            db.execute("DELETE FROM history WHERE path=? AND session_id=?", key)
-        return last, cleared_pending
+            db.execute(
+                "DELETE FROM history WHERE path=? AND session_id=? AND id<=?",
+                (*key, limit),
+            )
+            return limit, cleared_pending

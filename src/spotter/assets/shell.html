@@ -782,6 +782,7 @@
           sentApproved: "Approved",
           sentToast: "Feedback sent to agent.",
           staleApproval: "File changed. Review the updated page and approve again.",
+          staleFeedback: "File changed. Review the updated page and send again.",
           approvedToast: "Artifact approved. Review complete.",
           errorEmpty: "Add at least one annotation or general comment.",
           choicesTitle: "Selected",
@@ -829,6 +830,7 @@
           sentApproved: "Одобрено",
           sentToast: "Правки отправлены агенту.",
           staleApproval: "Файл изменился. Проверьте обновлённую страницу и подтвердите ещё раз.",
+          staleFeedback: "Файл изменился. Проверьте обновлённую страницу и отправьте ещё раз.",
           approvedToast: "Артефакт одобрен. Ревью завершено.",
           errorEmpty: "Добавьте хотя бы одну заметку или общий комментарий.",
           choicesTitle: "Выбрано",
@@ -1132,10 +1134,12 @@
                 resendBtn.addEventListener("click", async () => {
                   resendBtn.disabled = true;
                   try {
-                    const res = await apiPost("feedback", {
+                    const resendPayload = {
                       general_message: item.general_message || "",
                       annotations: item.annotations || []
-                    });
+                    };
+                    if (displayedRevision) resendPayload.revision = displayedRevision;
+                    const res = await apiPost("feedback", resendPayload);
                     if (res.batch && (!clearedThrough || res.batch.id > clearedThrough)) {
                       sentHistory.push(res.batch);
                       if (res.batch.id !== undefined) pendingIds.add(res.batch.id);
@@ -1418,9 +1422,9 @@
           },
           body: JSON.stringify(payload)
         });
-        if (resp.status === 409 && endpoint === "approve") {
+        if (resp.status === 409 && (endpoint === "approve" || endpoint === "feedback")) {
           reloadIframe();
-          throw new Error(t("staleApproval"));
+          throw new Error(t(endpoint === "approve" ? "staleApproval" : "staleFeedback"));
         }
         if (!resp.ok) {
           const text = await resp.text();
@@ -1464,7 +1468,11 @@
             form_id: formId || "",
             kind: kind || ""
           }))
-        } : { general_message: text.trim(), annotations };
+        } : {
+          general_message: text.trim(),
+          annotations,
+          ...(displayedRevision ? { revision: displayedRevision } : {})
+        };
 
         sendBtn.disabled = true;
         approveBtn.disabled = true;
@@ -1535,14 +1543,24 @@
         postToIframe({ type: "spotter:set_lang", lang });
       });
       clearHistory.addEventListener("click", async () => {
-        const queued = pendingIds.size;
+        let maxId = 0;
+        for (const item of agentMessages) {
+          if (Number.isSafeInteger(item.id) && item.id > maxId) maxId = item.id;
+        }
+        for (const item of sentHistory) {
+          if (Number.isSafeInteger(item.id) && item.id > maxId) maxId = item.id;
+        }
+        for (const id of pendingIds) {
+          if (Number.isSafeInteger(id) && id > maxId) maxId = id;
+        }
+        const queued = Array.from(pendingIds).filter((id) => id <= maxId).length;
         const prompt = queued > 0
           ? t("confirmClearPending").replace("{n}", String(queued))
           : t("confirmClear");
         if (!window.confirm(prompt + "\n\n" + boot.filePath)) return;
         clearHistory.disabled = true;
         try {
-          const result = await apiPost("history/clear", {});
+          const result = await apiPost("history/clear", maxId > 0 ? { through: maxId } : {});
           applyHistoryClear(result.through);
         } catch (err) {
           showToast(String(err), true);

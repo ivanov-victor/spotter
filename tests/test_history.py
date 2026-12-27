@@ -487,3 +487,64 @@ def test_private_home_rejects_symlink_file_and_foreign_owner(tmp_path, monkeypat
     with pytest.raises(OSError, match="owned by the current user"):
         ensure_private_home(real_home)
     assert stat.S_IMODE(real_home.stat().st_mode) == 0o755
+
+
+def test_approval_race_during_poll_read_expires_instead_of_approving(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "plan.html"
+    path.write_text("<p>V1</p>")
+    real_pending = History.pending_events
+    flipped = False
+
+    def race_pending(self, session, *, daemon_id):
+        nonlocal flipped
+        events = real_pending(self, session, daemon_id=daemon_id)
+        if not flipped and events:
+            flipped = True
+            path.write_text("<p>V2</p>")
+        return events
+
+    monkeypatch.setattr(History, "pending_events", race_pending)
+    with server() as client:
+        url, _ = open_page(client, path)
+        client.post(
+            url + "/approve", json={"message": "ok v1", "choices": [{"label": "A"}]}
+        ).raise_for_status()
+        assert poll(client, url)["status"] == "waiting"
+        entries = client.get(url + "/history").raise_for_status().json()["entries"]
+        assert entries[0]["general_message"] == "ok v1"
+        assert entries[0]["stale"] is True
+
+
+def test_scoped_history_clear_preserves_newer_messages(tmp_path):
+    path = tmp_path / "plan.html"
+    path.write_text("<p>V1</p>")
+    with server() as client:
+        url, page = open_page(client, path)
+        first_batch = (
+            client.post(url + "/feedback", json={"general_message": "first"})
+            .raise_for_status()
+            .json()["batch"]
+        )
+        second_batch = (
+            client.post(url + "/feedback", json={"general_message": "second"})
+            .raise_for_status()
+            .json()["batch"]
+        )
+        viewer = {"X-Spotter-Token": page["token"]}
+        cleared = (
+            client.post(
+                url + "/history/clear",
+                json={"through": first_batch["id"]},
+                headers=viewer,
+            )
+            .raise_for_status()
+            .json()
+        )
+        assert cleared == {"through": first_batch["id"], "cleared_pending": 1}
+        entries = client.get(url + "/history").raise_for_status().json()["entries"]
+        assert [e["id"] for e in entries] == [second_batch["id"]]
+        polled = poll(client, url)
+        assert polled["status"] == "feedback"
+        assert polled["general_message"] == "second"

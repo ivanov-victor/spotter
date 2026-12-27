@@ -24,6 +24,12 @@ class HistoryRequest(BaseModel):
     clear: bool = False
 
 
+class ClearHistoryRequest(BaseModel):
+    """Optional upper bound for clearing history from the browser sidebar."""
+
+    through: int | None = None
+
+
 class AnnotationItem(BaseModel):
     """Single text or element annotation captured in the browser."""
 
@@ -72,6 +78,7 @@ class FeedbackRequest(BaseModel):
     """Batch of user feedback submitted from the review sidebar."""
 
     general_message: str = ""
+    revision: str | None = None
     annotations: list[AnnotationItem] = Field(default_factory=list)
 
 

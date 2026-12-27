@@ -427,3 +427,32 @@ def test_stale_feedback_badge_and_resend_button_on_file_change(
     polled = spotter.poll(sid)
     assert polled["status"] == "feedback"
     assert polled["general_message"] == "Check timeline"
+
+
+def test_stale_feedback_conflict_reloads_and_preserves_draft(
+    page: Page, start_spotter: Callable[..., SpotterServer]
+) -> None:
+    spotter = start_spotter(watch_interval=30.0)
+    artifact, sid, url = spotter.open_artifact(
+        "<!doctype html><html><body><h1>Draft V1</h1></body></html>"
+    )
+    _open_review(page, url)
+
+    page.locator("#generalInput").fill("Keep this draft")
+    artifact.write_text(
+        "<!doctype html><html><body><h1>Draft V2</h1></body></html>",
+        encoding="utf-8",
+    )
+    page.locator("#sendBtn").click()
+
+    expect(page.locator("#toast")).to_contain_text("File changed")
+    expect(page.locator("#generalInput")).to_have_value("Keep this draft")
+    expect(page.frame_locator("#artifact").locator("h1")).to_have_text("Draft V2")
+    expect(page.locator("#approveBtn")).to_be_enabled()
+    assert spotter.poll(sid)["status"] == "waiting"
+
+    page.locator("#sendBtn").click()
+    expect(page.locator("#activityCount")).to_have_text("1")
+    polled = spotter.poll(sid)
+    assert polled["status"] == "feedback"
+    assert polled["general_message"] == "Keep this draft"

@@ -124,3 +124,32 @@ def test_identical_group_names_across_forms(review):
         ("id:header", "blue"),
         ("id:footer", "green"),
     ]
+
+
+def test_stale_page_cannot_submit_feedback(review):
+    client, artifact, url = review
+    old_revision = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    artifact.write_bytes(b"<p>V2</p>\r\n")
+    assert (
+        client.post(
+            url + "/feedback",
+            json={"general_message": "for v1", "revision": old_revision},
+        ).status_code
+        == 409
+    )
+    assert poll(client, url)["status"] == "waiting"
+
+    current = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    client.post(
+        url + "/feedback",
+        json={"general_message": "for v2", "revision": current},
+    ).raise_for_status()
+    assert poll(client, url)["general_message"] == "for v2"
+
+    # Unreadable/deleted file refuses feedback instead of saving revision=None.
+    artifact.unlink()
+    assert (
+        client.post(url + "/feedback", json={"general_message": "after unlink"}).status_code
+        == 409
+    )
+    assert poll(client, url)["status"] == "waiting"
