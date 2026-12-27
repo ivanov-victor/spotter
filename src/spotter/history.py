@@ -16,6 +16,13 @@ from spotter import ensure_private_home
 from spotter.models import AgentMessage, PollEvent, SentBatch, SessionState
 
 
+def _path_is_file(path_str: str) -> bool:
+    try:
+        return Path(path_str).is_file()
+    except OSError:
+        return False
+
+
 class History:
     def __init__(self, home: Path):
         ensure_private_home(home)
@@ -503,7 +510,7 @@ class History:
                     "last_opened_at": last_opened_at,
                     "dialogs": linked,
                     "tool": linked[0]["tool"] if linked else None,
-                    "exists": Path(path_str).is_file(),
+                    "exists": _path_is_file(path_str),
                 }
             )
         return results

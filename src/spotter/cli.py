@@ -309,6 +309,112 @@ def _tool_label(tool: str | None) -> str:
     return "—"
 
 
+_AGENT_TOOLS: tuple[tuple[str, str], ...] = (("codex", "Codex"), ("agy", "agy"))
+_AGENT_ENV_VARS = (
+    "CODEX_THREAD_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+    "ANTIGRAVITY_AGENT",
+)
+
+
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _clean_agent_launch_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for var in _AGENT_ENV_VARS:
+        env.pop(var, None)
+    return env
+
+
+def _resolve_launch_cwd(project: str | None) -> Path | None:
+    clean = (project or "").strip()
+    if not clean:
+        return Path.cwd()
+    candidate = Path(clean)
+    try:
+        if candidate.is_dir():
+            return candidate
+    except OSError:
+        pass
+    return None
+
+
+def _is_valid_conversation_id(conversation_id: str) -> bool:
+    cid = conversation_id.strip()
+    return bool(cid) and not cid.startswith("-") and not any(
+        ord(ch) < 32 or ord(ch) == 127 for ch in cid
+    )
+
+
+def _valid_dialogs(report: dict[str, Any]) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for dialog in report.get("dialogs") or []:
+        tool = dialog.get("tool")
+        conv_id = str(dialog.get("conversation_id") or "")
+        if tool in ("codex", "agy") and _is_valid_conversation_id(conv_id):
+            result.append(dialog)
+    return result
+
+
+def _build_resume_command(tool: str, conversation_id: str) -> list[str]:
+    if tool not in ("codex", "agy"):
+        raise ValueError(f"Unsupported agent tool: {tool}")
+    if not _is_valid_conversation_id(conversation_id):
+        raise ValueError(f"Invalid conversation ID: {conversation_id!r}")
+    cid = conversation_id.strip()
+    if tool == "codex":
+        return ["codex", "resume", cid]
+    return ["agy", "--conversation", cid]
+
+
+def _build_new_dialog_command(tool: str, file_path: Path) -> list[str]:
+    if tool not in ("codex", "agy"):
+        raise ValueError(f"Unsupported agent tool: {tool}")
+    prompt = f"Work on this Spotter HTML report: {file_path}"
+    if tool == "codex":
+        return ["codex", prompt]
+    return ["agy", "--prompt-interactive", prompt]
+
+
+def _launch_agent_cli(cmd: list[str], *, cwd: Path) -> int:
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            env=_clean_agent_launch_env(),
+            check=False,
+        )
+    except FileNotFoundError:
+        print(f"error: CLI not found in PATH: {cmd[0]}", file=sys.stderr)
+        return 127
+    except OSError as exc:
+        print(f"error: failed to start {cmd[0]}: {exc}", file=sys.stderr)
+        return 1
+    return int(proc.returncode)
+
+
+def _prompt_fallback_new_dialog() -> str | None:
+    if not sys.stdin.isatty():
+        return None
+    print(
+        "Start a new dialog for this report instead? [c] Codex / [a] agy / [q] Cancel: ",
+        end="",
+        flush=True,
+    )
+    answer = sys.stdin.readline().strip().lower()
+    if answer in ("c", "codex"):
+        return "codex"
+    if answer in ("a", "agy"):
+        return "agy"
+    return None
+
+
 class _ReportsPickerState:
     """Interactive selection and live search state for `spotter reports`."""
 
@@ -328,6 +434,12 @@ class _ReportsPickerState:
         self.limit = limit
         self.search_mode = False
         self.selected_index = 0
+        self.mode = "list"
+        self.active_report: dict[str, Any] | None = None
+        self.dialog_choices: list[dict[str, Any]] = []
+        self.dialog_index = 0
+        self.tool_index = 0
+        self.tool_notice = ""
 
     def visible_reports(self) -> list[dict[str, Any]]:
         needle = self.query.strip().casefold()
@@ -352,12 +464,74 @@ class _ReportsPickerState:
         else:
             self.selected_index = max(0, min(self.selected_index, count - 1))
 
+    def _reset_to_list(self) -> None:
+        self.mode = "list"
+        self.active_report = None
+        self.dialog_choices = []
+        self.dialog_index = 0
+        self.tool_index = 0
+        self.tool_notice = ""
+
     def handle_key(self, key: str) -> tuple[str, dict[str, Any] | None]:
+        if key == "CTRL_C":
+            return ("quit", None)
+
+        if self.mode == "choose_dialog":
+            count = len(self.dialog_choices)
+            if count > 0:
+                self.dialog_index = max(0, min(self.dialog_index, count - 1))
+            if key in ("UP", "k"):
+                if count > 0:
+                    self.dialog_index = max(0, self.dialog_index - 1)
+                return ("continue", None)
+            if key in ("DOWN", "j"):
+                if count > 0:
+                    self.dialog_index = min(count - 1, self.dialog_index + 1)
+                return ("continue", None)
+            if key == "ENTER" and count > 0 and self.active_report is not None:
+                return (
+                    "resume",
+                    {
+                        "report": self.active_report,
+                        "dialog": self.dialog_choices[self.dialog_index],
+                    },
+                )
+            if key in ("n", "N") and self.active_report is not None:
+                self.mode = "choose_tool"
+                self.tool_index = 0
+                self.tool_notice = ""
+                return ("continue", None)
+            if key in ("ESC", "q"):
+                self._reset_to_list()
+                return ("continue", None)
+            return ("continue", None)
+
+        if self.mode == "choose_tool":
+            count = len(_AGENT_TOOLS)
+            self.tool_index = max(0, min(self.tool_index, count - 1))
+            if key in ("UP", "k"):
+                self.tool_index = max(0, self.tool_index - 1)
+                return ("continue", None)
+            if key in ("DOWN", "j"):
+                self.tool_index = min(count - 1, self.tool_index + 1)
+                return ("continue", None)
+            if key == "1" and self.active_report is not None:
+                return ("new_dialog", {"report": self.active_report, "tool": _AGENT_TOOLS[0][0]})
+            if key == "2" and self.active_report is not None:
+                return ("new_dialog", {"report": self.active_report, "tool": _AGENT_TOOLS[1][0]})
+            if key == "ENTER" and self.active_report is not None:
+                return (
+                    "new_dialog",
+                    {"report": self.active_report, "tool": _AGENT_TOOLS[self.tool_index][0]},
+                )
+            if key in ("ESC", "q"):
+                self._reset_to_list()
+                return ("continue", None)
+            return ("continue", None)
+
         items = self.visible_reports()
         self._clamp(len(items))
 
-        if key == "CTRL_C":
-            return ("quit", None)
         if key == "ENTER":
             if items:
                 return ("open", items[self.selected_index])
@@ -399,6 +573,32 @@ class _ReportsPickerState:
         if key == "/":
             self.search_mode = True
             return ("continue", None)
+        if key in ("r", "R"):
+            if not items:
+                return ("continue", None)
+            report = items[self.selected_index]
+            dialogs = _valid_dialogs(report)
+            if len(dialogs) == 1:
+                return ("resume", {"report": report, "dialog": dialogs[0]})
+            if len(dialogs) >= 2:
+                self.mode = "choose_dialog"
+                self.active_report = report
+                self.dialog_choices = dialogs
+                self.dialog_index = 0
+                return ("continue", None)
+            self.mode = "choose_tool"
+            self.active_report = report
+            self.tool_index = 0
+            self.tool_notice = "No linked dialog saved for this report. Start a new dialog:"
+            return ("continue", None)
+        if key in ("n", "N"):
+            if not items:
+                return ("continue", None)
+            self.mode = "choose_tool"
+            self.active_report = items[self.selected_index]
+            self.tool_index = 0
+            self.tool_notice = ""
+            return ("continue", None)
         if key == "k":
             self.selected_index -= 1
             self._clamp(len(items))
@@ -416,6 +616,9 @@ def _format_report_row(report: dict[str, Any]) -> str:
     project = report.get("project") or ""
     proj_name = _sanitize_terminal_text(Path(project).name) if project else "—"
     tool = _tool_label(report.get("tool"))
+    dialogs = _valid_dialogs(report)
+    if len(dialogs) > 1:
+        tool = f"{tool} (+{len(dialogs) - 1})"
     ts = report.get("last_opened_at")
     stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else ""
     missing = " [missing]" if not report.get("exists", True) else ""
@@ -439,12 +642,58 @@ def _render_reports_screen(
     max_lines: int | None = None,
     max_cols: int | None = None,
 ) -> str:
-    items = state.visible_reports()
-    state._clamp(len(items))
     term_size = shutil.get_terminal_size((80, 24))
     term_lines = max_lines if max_lines is not None else term_size.lines
     term_cols = max_cols if max_cols is not None else term_size.columns
     line_width = max(1, term_cols - 1)
+
+    if state.mode == "choose_dialog":
+        report = state.active_report or {}
+        raw_title = (report.get("title") or Path(report.get("path", "")).stem).strip()
+        title = _sanitize_terminal_text(raw_title) or "—"
+        lines = [
+            f"Resume dialog  ·  {title}",
+            "↑/↓ move  Enter resume  n new dialog  Esc back",
+            "",
+        ]
+        choices = state.dialog_choices
+        page_size = max(1, term_lines - 4)
+        if len(choices) > page_size:
+            start = max(0, min(state.dialog_index - page_size // 2, len(choices) - page_size))
+            end = min(len(choices), start + page_size)
+        else:
+            start, end = 0, len(choices)
+        for idx in range(start, end):
+            dialog = choices[idx]
+            marker = "> " if idx == state.dialog_index else "  "
+            tool = _tool_label(dialog.get("tool"))
+            creator = " [creator]" if dialog.get("is_creator") else ""
+            conv_id = _sanitize_terminal_text(str(dialog.get("conversation_id") or ""))
+            ts = dialog.get("last_opened_at")
+            stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else ""
+            lines.append(f"{marker}{tool}{creator}  ·  {conv_id}  ·  {stamp}")
+        if len(choices) > page_size:
+            lines.append(f"  Showing {start + 1}-{end} of {len(choices)}")
+        return "\n".join(_truncate_terminal_line(line, line_width) for line in lines)
+
+    if state.mode == "choose_tool":
+        report = state.active_report or {}
+        raw_title = (report.get("title") or Path(report.get("path", "")).stem).strip()
+        title = _sanitize_terminal_text(raw_title) or "—"
+        lines = [
+            f"New dialog  ·  {title}",
+            "↑/↓ move  Enter start  1 Codex  2 agy  Esc back",
+            "",
+        ]
+        if state.tool_notice:
+            lines.append(f"  {_sanitize_terminal_text(state.tool_notice)}")
+        for idx, (_tool_id, label) in enumerate(_AGENT_TOOLS):
+            marker = "> " if idx == state.tool_index else "  "
+            lines.append(f"{marker}{idx + 1}. {label}")
+        return "\n".join(_truncate_terminal_line(line, line_width) for line in lines)
+
+    items = state.visible_reports()
+    state._clamp(len(items))
     proj_label = _sanitize_terminal_text(Path(state.current_project).name or state.current_project)
     scope = "All projects" if state.show_all else f"Project: {proj_label}"
     safe_query = _sanitize_terminal_text(state.query)
@@ -453,7 +702,7 @@ def _render_reports_screen(
     )
     lines = [
         f"Spotter Reports  [{scope}]  {search_label}",
-        "↑/↓ move  Enter open  / search  a/Tab toggle all  q quit",
+        "↑/↓ move  Enter open  r resume  n new  / search  a/Tab all  q quit",
         "",
     ]
     if not items:
@@ -510,7 +759,7 @@ def _read_picker_key(fd: int) -> str:
     return raw.decode("utf-8", errors="ignore")
 
 
-def _run_reports_picker(state: _ReportsPickerState) -> dict[str, Any] | None:
+def _run_reports_picker(state: _ReportsPickerState) -> tuple[str, dict[str, Any]] | None:
     import termios
     import tty
 
@@ -526,8 +775,8 @@ def _run_reports_picker(state: _ReportsPickerState) -> dict[str, Any] | None:
             action, selected = state.handle_key(key)
             if action == "quit":
                 return None
-            if action == "open":
-                return selected
+            if action in ("open", "resume", "new_dialog") and selected is not None:
+                return (action, selected)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
         sys.stdout.write("\x1b[2J\x1b[H")
@@ -544,12 +793,13 @@ def _open_session(
     payload: dict[str, Any] = {"path": str(file_path)}
     if restore:
         payload["restore"] = True
-    if include_dialog:
+    else:
         payload["project"] = (
             project_override.strip()
             if (project_override and project_override.strip())
             else str(_detect_project_root(file_path))
         )
+    if include_dialog:
         detected = _detect_dialog()
         if detected is not None:
             tool, conv_id = detected
@@ -672,9 +922,10 @@ def _open_and_show(
     no_browser: bool,
     force_open: bool,
     project: str | None = None,
+    link_dialog: bool = True,
 ) -> int:
     info = _ensure_daemon()
-    session_data = _open_session(info, file_path, True, project)
+    session_data = _open_session(info, file_path, link_dialog, project)
     url = session_data["url"]
     has_viewers = bool(session_data.get("has_active_viewers"))
 
@@ -714,6 +965,103 @@ def _cmd_path(args: argparse.Namespace) -> int:
     return 0
 
 
+def _handle_report_action(action: str, payload: dict[str, Any]) -> int:
+    if action == "open":
+        target = Path(payload["path"])
+        if not _safe_is_file(target):
+            print(f"error: file not found: {target}", file=sys.stderr)
+            return 1
+        return _open_and_show(
+            target,
+            no_browser=False,
+            force_open=False,
+            project=payload.get("project") or None,
+            link_dialog=False,
+        )
+
+    if action == "resume":
+        report = payload["report"]
+        dialog = payload["dialog"]
+        target = Path(report["path"])
+        if not _safe_is_file(target):
+            print(f"error: file not found: {target}", file=sys.stderr)
+            return 1
+        project = report.get("project") or dialog.get("project") or None
+        _open_and_show(
+            target,
+            no_browser=False,
+            force_open=False,
+            project=project,
+            link_dialog=False,
+        )
+        tool = dialog["tool"]
+        launch_project = dialog.get("project") or report.get("project") or None
+        cwd = _resolve_launch_cwd(launch_project)
+        if cwd is None:
+            print(
+                f"error: project directory not found or inaccessible: {launch_project}; "
+                "report remains open in the browser.",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            cmd = _build_resume_command(tool, dialog["conversation_id"])
+            rc = _launch_agent_cli(cmd, cwd=cwd)
+        except ValueError as exc:
+            print(f"warning: {exc}", file=sys.stderr)
+            rc = 1
+        if rc == 0:
+            return 0
+        print(
+            f"warning: failed to resume {_tool_label(tool)} dialog (exit {rc}); report remains open in the browser.",
+            file=sys.stderr,
+        )
+        interactive_fallback = sys.stdin.isatty()
+        fallback_tool = _prompt_fallback_new_dialog()
+        if fallback_tool is not None:
+            fallback_project = report.get("project") or None
+            fallback_cwd = _resolve_launch_cwd(fallback_project)
+            if fallback_cwd is None:
+                print(
+                    f"error: project directory not found or inaccessible: {fallback_project}; "
+                    "report remains open in the browser.",
+                    file=sys.stderr,
+                )
+                return 1
+            new_cmd = _build_new_dialog_command(fallback_tool, target)
+            return _launch_agent_cli(new_cmd, cwd=fallback_cwd)
+        return 0 if interactive_fallback else rc
+
+    if action == "new_dialog":
+        report = payload["report"]
+        tool = payload["tool"]
+        target = Path(report["path"])
+        if not _safe_is_file(target):
+            print(f"error: file not found: {target}", file=sys.stderr)
+            return 1
+        launch_project = report.get("project") or None
+        _open_and_show(
+            target,
+            no_browser=False,
+            force_open=False,
+            project=launch_project,
+            link_dialog=False,
+        )
+        cwd = _resolve_launch_cwd(launch_project)
+        if cwd is None:
+            print(
+                f"error: project directory not found or inaccessible: {launch_project}; "
+                "report remains open in the browser.",
+                file=sys.stderr,
+            )
+            return 1
+        cmd = _build_new_dialog_command(tool, target)
+        return _launch_agent_cli(cmd, cwd=cwd)
+
+    print(f"error: unknown report action: {action}", file=sys.stderr)
+    return 1
+
+
 def _cmd_reports(args: argparse.Namespace) -> int:
     from spotter.history import History
 
@@ -735,19 +1083,14 @@ def _cmd_reports(args: argparse.Namespace) -> int:
             query=args.query or "",
             limit=args.limit,
         )
-        selected = _run_reports_picker(state)
-        if selected is None:
+        result = _run_reports_picker(state)
+        if result is None:
             return 0
-        target = Path(selected["path"])
-        if not target.is_file():
-            print(f"error: file not found: {target}", file=sys.stderr)
-            return 1
-        return _open_and_show(
-            target,
-            no_browser=False,
-            force_open=False,
-            project=selected.get("project") or None,
-        )
+        if isinstance(result, tuple):
+            action, payload = result
+        else:
+            action, payload = "open", result
+        return _handle_report_action(action, payload)
 
     reports = history.list_reports(
         project=None if args.all else current_project,
