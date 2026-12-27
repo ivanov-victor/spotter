@@ -279,12 +279,12 @@
     }
 
     .activity-body {
-      max-height: min(36vh, 360px);
+      max-height: min(46vh, 460px);
       overflow-y: auto;
-      padding: 0 12px 10px;
+      padding: 0 12px 12px;
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 10px;
     }
 
     .activity-body.collapsed {
@@ -347,13 +347,32 @@
       font-weight: 700;
     }
 
+    .feed-item.sent.has-items {
+      background: transparent;
+      border: none;
+      border-left: none;
+      border-radius: 0;
+      padding: 2px 0;
+    }
+
+    .feed-item.sent.has-items > .feed-meta {
+      padding: 0 2px 5px;
+      margin-bottom: 0;
+    }
+
+    .feed-item.sent.has-items > .feed-body {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
     .history-item-wrap {
-      margin-top: 6px;
-      padding: 6px 7px;
-      border-radius: 5px;
+      margin-top: 0;
+      padding: 9px 11px;
+      border-radius: 8px;
       border: 1px solid var(--border);
       border-left: 3px solid var(--border);
-      background: rgba(255, 255, 255, 0.02);
+      background: var(--bg-card);
     }
 
     .history-item-wrap.status-queued {
@@ -381,20 +400,33 @@
       align-items: center;
       justify-content: space-between;
       gap: 6px;
-      margin-bottom: 2px;
+      margin-bottom: 5px;
     }
 
     .item-id-pill {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 10px;
+      font-size: 10.5px;
       font-weight: 700;
       color: var(--text-muted);
+    }
+
+    .history-item-wrap.status-answered .item-id-pill {
+      color: #86efac;
+    }
+
+    .history-item-wrap.status-needs_clarification .item-id-pill,
+    .history-item-wrap.status-stale .item-id-pill {
+      color: #fcd34d;
+    }
+
+    .history-item-wrap.status-received .item-id-pill {
+      color: #93c5fd;
     }
 
     .item-status-pill {
       font-size: 10px;
       font-weight: 700;
-      padding: 1px 6px;
+      padding: 1.5px 7px;
       border-radius: 999px;
       white-space: nowrap;
     }
@@ -425,32 +457,59 @@
     }
 
     .history-item-wrap .history-entry {
-      margin-top: 2px;
-      padding: 2px 0 0;
+      margin-top: 0;
+      padding: 0;
       border-top: 0;
     }
 
+    .history-item-wrap .history-source {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-muted);
+      margin-bottom: 3px;
+    }
+
+    .history-item-wrap .history-quote {
+      font-size: 11px;
+      line-height: 1.38;
+      color: var(--text-muted);
+      margin: 3px 0 6px;
+      padding-left: 8px;
+      border-left: 2px solid var(--border);
+    }
+
+    .history-item-wrap .history-comment {
+      font-size: 12.5px;
+      font-weight: 600;
+      line-height: 1.4;
+      color: var(--text);
+    }
+
     .item-replies {
-      margin-top: 5px;
+      margin-top: 8px;
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 5px;
     }
 
     .item-reply {
-      padding: 4px 7px;
-      border-radius: 4px;
-      font-size: 11.5px;
+      padding: 7px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      line-height: 1.42;
       white-space: pre-wrap;
       overflow-wrap: anywhere;
       background: rgba(34, 197, 94, 0.1);
-      border-left: 2px solid #22c55e;
-      color: var(--text);
+      border: 1px solid rgba(34, 197, 94, 0.22);
+      border-left: 1px solid rgba(34, 197, 94, 0.22);
+      color: #dcfce7;
     }
 
     .item-reply.status-needs_clarification {
       background: rgba(217, 119, 6, 0.12);
-      border-left-color: #d97706;
+      border-color: rgba(217, 119, 6, 0.28);
+      border-left-color: rgba(217, 119, 6, 0.28);
+      color: #fef3c7;
     }
 
     .feed-item {
@@ -1237,6 +1296,7 @@
           entry.appendChild(quote);
         }
         const text = document.createElement("span");
+        text.className = "history-comment";
         text.textContent = comment;
         entry.appendChild(text);
         if (linked) {
@@ -1362,7 +1422,8 @@
           }
 
           const el = document.createElement("div");
-          el.className = "feed-item " + item.type + (item.stale ? " stale" : "");
+          const hasItems = item.type === "sent" && item.items.length > 0;
+          el.className = "feed-item " + item.type + (item.stale ? " stale" : "") + (hasItems ? " has-items" : "");
 
           const meta = document.createElement("div");
           meta.className = "feed-meta";
@@ -1383,6 +1444,7 @@
           meta.append(label, timeEl);
 
           const body = document.createElement("div");
+          body.className = "feed-body";
           if (item.type === "agent") {
             body.textContent = item.text;
           } else {
