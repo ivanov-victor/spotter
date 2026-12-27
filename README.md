@@ -53,6 +53,7 @@ When auto-update is enabled, the next `spotter open` after a package upgrade syn
 - Sent feedback, approvals, and agent messages are stored locally in `~/.spotter/history.db` (or `$SPOTTER_HOME/history.db`), keyed by resolved file path. Drafts and tokens are never stored.
 - Each queued submission is bound to the file's SHA-256 hash: if the HTML changes or is replaced before `poll`, the old submission is never delivered automatically and is marked stale in the sidebar with a **Send again** button. Uncollected approvals expire on daemon restart and downgrade to feedback without choices.
 - Clearing history (`spotter history <file.html> --clear` or the sidebar **Clear** button) removes both visible history and queued pending items for that path while keeping the HTML file and open drafts.
+- Opening a report from Codex (`CODEX_THREAD_ID`) or Antigravity (`ANTIGRAVITY_ROOT_CONVERSATION_ID` / `ANTIGRAVITY_CONVERSATION_ID`) records the project, tool, and conversation link in `history.db` without duplicating entries or overwriting on plain terminal opens (and links survive history clearing).
 - `SPOTTER_HOME` must be a dedicated private directory owned by your user (symlinks are rejected; permissions are locked to `0700` / `0600`).
 
 ## Security Model

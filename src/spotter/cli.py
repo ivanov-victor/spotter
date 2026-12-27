@@ -21,6 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -204,12 +205,60 @@ def _resolve_existing_file(path_arg: str) -> Path:
     return resolved
 
 
-def _open_session(info: dict[str, Any], file_path: Path) -> dict[str, Any]:
+def _detect_dialog(environ: Mapping[str, str] | None = None) -> tuple[str, str] | None:
+    env = os.environ if environ is None else environ
+    codex_id = (env.get("CODEX_THREAD_ID") or "").strip()
+    agy_id = (
+        (env.get("ANTIGRAVITY_ROOT_CONVERSATION_ID") or "").strip()
+        or (env.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    )
+    if codex_id and agy_id:
+        if (env.get("ANTIGRAVITY_AGENT") or "").strip():
+            return ("agy", agy_id)
+        return ("codex", codex_id)
+    if codex_id:
+        return ("codex", codex_id)
+    if agy_id:
+        return ("agy", agy_id)
+    return None
+
+
+def _find_git_root(start: Path) -> Path | None:
+    for candidate in (start, *start.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def _detect_project_root(file_path: Path, cwd: Path | None = None) -> Path:
+    resolved_file = file_path.expanduser().resolve()
+    home = _spotter_home().expanduser().resolve()
+    if not resolved_file.is_relative_to(home):
+        file_root = _find_git_root(resolved_file.parent)
+        if file_root is not None:
+            return file_root
+    start = (cwd if cwd is not None else Path.cwd()).resolve()
+    return _find_git_root(start) or start
+
+
+def _open_session(
+    info: dict[str, Any],
+    file_path: Path,
+    include_dialog: bool = False,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {"path": str(file_path)}
+    if include_dialog:
+        detected = _detect_dialog()
+        if detected is not None:
+            tool, conv_id = detected
+            payload["project"] = str(_detect_project_root(file_path))
+            payload["tool"] = tool
+            payload["conversation_id"] = conv_id
     status, data = _http_json(
         "POST",
         f"{_base_url(info)}/api/sessions/open",
         token=info["token"],
-        payload={"path": str(file_path)},
+        payload=payload,
         timeout=5.0,
     )
     if status != 200:
@@ -319,7 +368,7 @@ def _format_poll_output(data: dict[str, Any], file_path: Path) -> str:
 def _cmd_open(args: argparse.Namespace) -> int:
     file_path = _resolve_existing_file(args.file)
     info = _ensure_daemon()
-    session_data = _open_session(info, file_path)
+    session_data = _open_session(info, file_path, True)
     url = session_data["url"]
     has_viewers = bool(session_data.get("has_active_viewers"))
 

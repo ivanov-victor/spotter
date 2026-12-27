@@ -15,6 +15,9 @@ class OpenSessionRequest(BaseModel):
     """Payload to open or register an HTML artifact session."""
 
     path: str
+    project: str | None = None
+    tool: Literal["codex", "agy"] | None = None
+    conversation_id: str | None = None
 
 
 class HistoryRequest(BaseModel):

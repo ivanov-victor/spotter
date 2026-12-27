@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import stat
+import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict
@@ -51,6 +52,20 @@ class History:
                     daemon_id TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS history_document ON history(path, session_id, id);
+                CREATE TABLE IF NOT EXISTS report_dialogs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    project TEXT NOT NULL DEFAULT '',
+                    tool TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    is_creator INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    last_opened_at REAL NOT NULL,
+                    UNIQUE(path, session_id, tool, conversation_id)
+                );
+                CREATE INDEX IF NOT EXISTS report_dialogs_document
+                    ON report_dialogs(path, session_id, is_creator DESC, last_opened_at DESC, id DESC);
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(history)")}
             if "daemon_id" not in columns:
@@ -227,3 +242,101 @@ class History:
                 (*key, limit),
             )
             return limit, cleared_pending
+
+    def link_dialog(
+        self,
+        session: SessionState,
+        *,
+        project: str,
+        tool: str,
+        conversation_id: str,
+        now: float | None = None,
+    ) -> dict:
+        ts = time.time() if now is None else now
+        clean_project = project.strip()
+        clean_conv = conversation_id.strip()
+        path_str = str(session.file_path)
+        sid = session.session_id
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT id, project, is_creator, created_at FROM report_dialogs "
+                "WHERE path=? AND session_id=? AND tool=? AND conversation_id=?",
+                (path_str, sid, tool, clean_conv),
+            ).fetchone()
+            if existing is not None:
+                row_id, prev_project, is_creator, created_at = existing
+                next_project = prev_project or clean_project
+                db.execute(
+                    "UPDATE report_dialogs SET project=?, last_opened_at=? WHERE id=?",
+                    (next_project, ts, row_id),
+                )
+                return {
+                    "id": row_id,
+                    "path": path_str,
+                    "session_id": sid,
+                    "project": next_project,
+                    "tool": tool,
+                    "conversation_id": clean_conv,
+                    "is_creator": bool(is_creator),
+                    "created_at": created_at,
+                    "last_opened_at": ts,
+                }
+
+            has_any = db.execute(
+                "SELECT EXISTS(SELECT 1 FROM report_dialogs WHERE path=? AND session_id=?)",
+                (path_str, sid),
+            ).fetchone()[0]
+            is_creator = 0 if has_any else 1
+            cursor = db.execute(
+                "INSERT INTO report_dialogs("
+                "path, session_id, project, tool, conversation_id, "
+                "is_creator, created_at, last_opened_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (path_str, sid, clean_project, tool, clean_conv, is_creator, ts, ts),
+            )
+            return {
+                "id": cursor.lastrowid,
+                "path": path_str,
+                "session_id": sid,
+                "project": clean_project,
+                "tool": tool,
+                "conversation_id": clean_conv,
+                "is_creator": bool(is_creator),
+                "created_at": ts,
+                "last_opened_at": ts,
+            }
+
+    def dialogs(self, session: SessionState) -> list[dict]:
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT id, path, session_id, project, tool, conversation_id, "
+                "is_creator, created_at, last_opened_at "
+                "FROM report_dialogs WHERE path=? AND session_id=? "
+                "ORDER BY is_creator DESC, last_opened_at DESC, id DESC",
+                (str(session.file_path), session.session_id),
+            ).fetchall()
+        return [
+            {
+                "id": row_id,
+                "path": path_str,
+                "session_id": sid,
+                "project": project,
+                "tool": tool,
+                "conversation_id": conv_id,
+                "is_creator": bool(is_creator),
+                "created_at": created_at,
+                "last_opened_at": last_opened_at,
+            }
+            for (
+                row_id,
+                path_str,
+                sid,
+                project,
+                tool,
+                conv_id,
+                is_creator,
+                created_at,
+                last_opened_at,
+            ) in rows
+        ]
