@@ -722,6 +722,17 @@ def _extract_html_title(html_text: str, fallback: str) -> str:
     return fallback
 
 
+def _read_html_title(path: Path, max_bytes: int = 65536) -> str:
+    """Read at most the leading prefix of an HTML file and extract its title."""
+    fallback = path.stem or path.name
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(max_bytes)
+    except OSError:
+        return fallback
+    return _extract_html_title(raw.decode("utf-8", errors="replace"), fallback)
+
+
 def _broadcast(session: SessionState, event_name: str, payload: dict[str, Any]) -> None:
     """Push an SSE event to all connected viewer queues for a session."""
     for queue in list(session.sse_queues):
@@ -1181,11 +1192,7 @@ def create_app(
                     },
                 )
 
-        try:
-            html_text = resolved.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            html_text = ""
-        report_title = _extract_html_title(html_text, resolved.stem or resolved.name)
+        report_title = await asyncio.to_thread(_read_html_title, resolved)
 
         async with session.history_lock:
             await run_history(

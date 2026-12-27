@@ -414,11 +414,11 @@ class History:
         *,
         project: str | None = None,
         query: str | None = None,
-        limit: int = 50,
+        limit: int | None = 50,
     ) -> list[dict]:
         clean_project = (project or "").strip()
         needle = (query or "").strip().casefold()
-        cap = max(0, int(limit))
+        cap = None if limit is None else max(0, int(limit))
         with self.connect() as db:
             if clean_project:
                 rows = db.execute(
@@ -445,7 +445,7 @@ class History:
                 matched.append(
                     (row_id, path_str, sid, title, row_project, created_at, last_opened_at)
                 )
-                if len(matched) >= cap:
+                if cap is not None and len(matched) >= cap:
                     break
 
             dialogs_by_key: dict[tuple[str, str], list[dict]] = {}

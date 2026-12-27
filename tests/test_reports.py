@@ -10,7 +10,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from spotter import cli
-from spotter.daemon import _extract_html_title, create_app
+from spotter.daemon import _extract_html_title, _read_html_title, create_app
 from spotter.history import History
 
 
@@ -54,11 +54,17 @@ def test_default_report_path_distinguishes_same_name_projects(tmp_path: Path, mo
     assert path_a.name == "plan.html"
     assert path_b.name == "plan.html"
 
-    # Non-ASCII and traversal characters produce safe directory/file names inside reports/.
+    # Non-ASCII and traversal characters produce safe, collision-free names inside reports/.
     weird = cli._default_report_path("../../План запуска", project_root=repo_a, home=home)
     assert weird.is_relative_to(home / "reports")
     assert ".." not in weird.parts
     assert weird.suffix == ".html"
+
+    mixed_a = cli._default_report_path("plan запуск", project_root=repo_a, home=home)
+    mixed_b = cli._default_report_path("plan релиз", project_root=repo_a, home=home)
+    assert mixed_a != mixed_b
+    assert mixed_a.is_relative_to(home / "reports")
+    assert mixed_b.is_relative_to(home / "reports")
 
 
 def test_open_registers_reports_and_filters_by_project_and_title(tmp_path: Path) -> None:
@@ -210,3 +216,80 @@ def test_reports_picker_state_navigation_search_toggle_and_select() -> None:
 
     action, _ = state.handle_key("q")
     assert action == "quit"
+
+
+def test_format_report_row_sanitizes_ansi_and_control_chars() -> None:
+    report = {
+        "title": "План \x1b[2J\x1b]52;c;ZXZpbA==\x07запуска\r\nподмена",
+        "project": "/tmp/my\x1b[31mproj",
+        "path": "/tmp/my\rproj/plan.html",
+        "tool": "codex",
+        "exists": True,
+        "last_opened_at": 100.0,
+    }
+    row = cli._format_report_row(report)
+    assert "\x1b" not in row
+    assert "\x07" not in row
+    assert "\r" not in row
+    assert "План запуска подмена" in row
+    assert "myproj" in row
+
+
+def test_reports_picker_viewport_scrolling_and_limit() -> None:
+    reports = [
+        {
+            "title": f"Report {i}",
+            "project": "/p/spotter",
+            "path": f"/p/spotter/r{i}.html",
+            "tool": "codex",
+            "exists": True,
+            "last_opened_at": float(1000 - i),
+        }
+        for i in range(25)
+    ]
+    state = cli._ReportsPickerState(reports, current_project="/p/spotter", limit=20)
+    assert len(state.visible_reports()) == 20
+
+    # With max_lines=10 -> page_size=(10-4)//2 = 3 items shown at once.
+    top_screen = cli._render_reports_screen(state, max_lines=10)
+    assert "Report 0" in top_screen
+    assert "Report 19" not in top_screen
+    assert "Showing 1-3 of 20" in top_screen
+
+    for _ in range(15):
+        state.handle_key("DOWN")
+    mid_screen = cli._render_reports_screen(state, max_lines=10)
+    assert "> Report 15" in mid_screen
+    assert "Showing 15-17 of 20" in mid_screen
+
+
+def test_read_html_title_reads_prefix_only(tmp_path: Path) -> None:
+    large = tmp_path / "large.html"
+    # Title in leading prefix, followed by >100 KB of filler.
+    large.write_text(
+        "<title>Большой отчёт</title>" + ("x" * 120_000),
+        encoding="utf-8",
+    )
+    assert _read_html_title(large) == "Большой отчёт"
+
+    # Title past the 64 KB prefix falls back to filename stem.
+    late = tmp_path / "late_title.html"
+    late.write_text((" " * 70_000) + "<title>Too Late</title>", encoding="utf-8")
+    assert _read_html_title(late) == "late_title"
+
+
+def test_list_reports_limit_none_returns_all(tmp_path: Path) -> None:
+    from spotter.models import SessionState
+
+    history = History(tmp_path / "state")
+    for i in range(5):
+        p = tmp_path / f"r{i}.html"
+        p.write_text(f"<title>R{i}</title>", encoding="utf-8")
+        history.register_report(
+            SessionState(session_id=cli._compute_session_id(p), file_path=p),
+            title=f"R{i}",
+            project="/p/spotter",
+            now=float(i),
+        )
+    assert len(history.list_reports(limit=None)) == 5
+    assert len(history.list_reports(limit=2)) == 2

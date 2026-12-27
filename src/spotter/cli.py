@@ -13,6 +13,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -241,8 +242,26 @@ def _detect_project_root(file_path: Path, cwd: Path | None = None) -> Path:
     return _find_git_root(start) or start
 
 
+_ANSI_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
+
+
+def _sanitize_terminal_text(raw: str) -> str:
+    stripped = _ANSI_RE.sub("", raw)
+    cleaned = "".join(
+        " " if (ord(ch) < 32 or 127 <= ord(ch) <= 159) else ch
+        for ch in stripped
+    )
+    return " ".join(cleaned.split())
+
+
 def _slugify(raw: str, *, default: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")[:40].strip("-")
+    has_non_ascii_alnum = any(ch.isalnum() and not ch.isascii() for ch in raw)
+    if slug and has_non_ascii_alnum:
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:4]
+        return f"{slug[:35].strip('-')}-{digest}"
     if slug:
         return slug
     return f"{default}-{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:6]}"
@@ -298,11 +317,13 @@ class _ReportsPickerState:
         current_project: str,
         show_all: bool = False,
         query: str = "",
+        limit: int | None = None,
     ) -> None:
         self.all_reports = all_reports
         self.current_project = current_project
         self.show_all = show_all
         self.query = query
+        self.limit = limit
         self.search_mode = False
         self.selected_index = 0
 
@@ -319,6 +340,8 @@ class _ReportsPickerState:
             ):
                 continue
             items.append(report)
+            if self.limit is not None and len(items) >= self.limit:
+                break
         return items
 
     def _clamp(self, count: int) -> None:
@@ -386,22 +409,29 @@ class _ReportsPickerState:
 
 
 def _format_report_row(report: dict[str, Any]) -> str:
-    title = (report.get("title") or Path(report["path"]).stem).strip()
+    raw_title = (report.get("title") or Path(report["path"]).stem).strip()
+    title = _sanitize_terminal_text(raw_title) or "—"
     project = report.get("project") or ""
-    proj_name = Path(project).name if project else "—"
+    proj_name = _sanitize_terminal_text(Path(project).name) if project else "—"
     tool = _tool_label(report.get("tool"))
     ts = report.get("last_opened_at")
     stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else ""
     missing = " [missing]" if not report.get("exists", True) else ""
-    short_path = _shorten_home(report["path"])
+    short_path = _sanitize_terminal_text(_shorten_home(report["path"]))
     return f"{title}{missing}  ·  {proj_name}  ·  {tool}  ·  {stamp}\n    {short_path}"
 
 
-def _render_reports_screen(state: _ReportsPickerState) -> str:
+def _render_reports_screen(
+    state: _ReportsPickerState, *, max_lines: int | None = None
+) -> str:
     items = state.visible_reports()
     state._clamp(len(items))
-    scope = "All projects" if state.show_all else f"Project: {Path(state.current_project).name or state.current_project}"
-    search_label = f"/{state.query}_" if state.search_mode else (f"/{state.query}" if state.query else "/ search")
+    proj_label = _sanitize_terminal_text(Path(state.current_project).name or state.current_project)
+    scope = "All projects" if state.show_all else f"Project: {proj_label}"
+    safe_query = _sanitize_terminal_text(state.query)
+    search_label = (
+        f"/{safe_query}_" if state.search_mode else (f"/{safe_query}" if safe_query else "/ search")
+    )
     lines = [
         f"Spotter Reports  [{scope}]  {search_label}",
         "↑/↓ move  Enter open  / search  a/Tab toggle all  q quit",
@@ -411,12 +441,25 @@ def _render_reports_screen(state: _ReportsPickerState) -> str:
         hint = "No reports match." if state.show_all or state.query else "No reports in this project yet. Press 'a' or Tab to view all projects."
         lines.append(f"  {hint}")
         return "\n".join(lines)
-    for idx, item in enumerate(items):
+
+    term_lines = max_lines if max_lines is not None else shutil.get_terminal_size((80, 24)).lines
+    page_size = max(1, (term_lines - 4) // 2)
+    if len(items) > page_size:
+        start = max(0, min(state.selected_index - page_size // 2, len(items) - page_size))
+        end = min(len(items), start + page_size)
+    else:
+        start, end = 0, len(items)
+
+    for idx in range(start, end):
+        item = items[idx]
         marker = "> " if idx == state.selected_index else "  "
         row_lines = _format_report_row(item).splitlines()
         lines.append(f"{marker}{row_lines[0]}")
         for extra in row_lines[1:]:
             lines.append(f"  {extra}")
+
+    if len(items) > page_size:
+        lines.append(f"  Showing {start + 1}-{end} of {len(items)}")
     return "\n".join(lines)
 
 
@@ -652,12 +695,13 @@ def _cmd_reports(args: argparse.Namespace) -> int:
     interactive = not args.no_interactive and not args.json and sys.stdin.isatty() and sys.stdout.isatty()
 
     if interactive:
-        all_reports = history.list_reports(project=None, query=None, limit=max(args.limit, 200))
+        all_reports = history.list_reports(project=None, query=None, limit=None)
         state = _ReportsPickerState(
             all_reports,
             current_project=current_project,
             show_all=args.all,
             query=args.query or "",
+            limit=args.limit,
         )
         selected = _run_reports_picker(state)
         if selected is None:
