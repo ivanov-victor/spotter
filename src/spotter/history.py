@@ -266,7 +266,7 @@ class History:
             ).fetchone()
             if existing is not None:
                 row_id, prev_project, is_creator, created_at = existing
-                next_project = clean_project or prev_project
+                next_project = prev_project or clean_project
                 db.execute(
                     "UPDATE report_dialogs SET project=?, last_opened_at=? WHERE id=?",
                     (next_project, ts, row_id),

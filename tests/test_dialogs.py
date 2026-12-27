@@ -39,6 +39,12 @@ def test_detect_dialog_codex_agy_and_terminal() -> None:
     )
     assert cli._detect_dialog(
         {
+            "ANTIGRAVITY_ROOT_CONVERSATION_ID": "   ",
+            "ANTIGRAVITY_CONVERSATION_ID": "agy-child",
+        }
+    ) == ("agy", "agy-child")
+    assert cli._detect_dialog(
+        {
             "CODEX_THREAD_ID": "codex-1",
             "ANTIGRAVITY_ROOT_CONVERSATION_ID": "agy-root",
             "ANTIGRAVITY_AGENT": "1",
@@ -91,7 +97,7 @@ def test_open_links_codex_agy_and_terminal_without_duplicates(tmp_path: Path) ->
             "/api/sessions/open",
             json={
                 "path": str(path),
-                "project": "/projects/spotter",
+                "project": "/tmp/elsewhere",
                 "tool": "codex",
                 "conversation_id": "thread-1",
             },

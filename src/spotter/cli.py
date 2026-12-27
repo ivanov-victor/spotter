@@ -209,10 +209,9 @@ def _detect_dialog(environ: Mapping[str, str] | None = None) -> tuple[str, str] 
     env = os.environ if environ is None else environ
     codex_id = (env.get("CODEX_THREAD_ID") or "").strip()
     agy_id = (
-        env.get("ANTIGRAVITY_ROOT_CONVERSATION_ID")
-        or env.get("ANTIGRAVITY_CONVERSATION_ID")
-        or ""
-    ).strip()
+        (env.get("ANTIGRAVITY_ROOT_CONVERSATION_ID") or "").strip()
+        or (env.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    )
     if codex_id and agy_id:
         if (env.get("ANTIGRAVITY_AGENT") or "").strip():
             return ("agy", agy_id)
