@@ -110,6 +110,16 @@ class History:
                 );
                 CREATE INDEX IF NOT EXISTS item_replies_document
                     ON item_replies(path, session_id, item_id, id);
+                CREATE TABLE IF NOT EXISTS history_items (
+                    path TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    item_id TEXT NOT NULL,
+                    history_id INTEGER NOT NULL,
+                    batch_id TEXT NOT NULL,
+                    PRIMARY KEY(path, session_id, item_id)
+                );
+                CREATE INDEX IF NOT EXISTS history_items_history
+                    ON history_items(path, session_id, history_id);
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(history)")}
             if "daemon_id" not in columns:
@@ -218,7 +228,14 @@ class History:
                 "VALUES (?, ?, ?, ?, ?)",
                 (*key, json.dumps(record, ensure_ascii=False), 1, daemon_id),
             )
-            record["id"] = cursor.lastrowid
+            history_id = cursor.lastrowid
+            record["id"] = history_id
+            if items:
+                db.executemany(
+                    "INSERT INTO history_items(path, session_id, item_id, history_id, batch_id) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    [(*key, it["item_id"], history_id, batch_id) for it in items],
+                )
         return record
 
     def entries(self, session: SessionState, *, pending: bool = False) -> list[dict]:
@@ -374,32 +391,17 @@ class History:
         key = (str(session.file_path), session.session_id)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            rows = db.execute(
-                "SELECT id, payload FROM history "
-                "WHERE path=? AND session_id=? AND visible=1 ORDER BY id",
-                key,
-            ).fetchall()
-            matched_history_id: int | None = None
-            matched_batch_id: str = ""
-            matched_stale = False
-            for row_id, raw_payload in rows:
-                entry = json.loads(raw_payload)
-                if entry.get("kind") == "agent":
-                    continue
-                for entry_item in entry.get("items") or []:
-                    if _normalize_item_id(str(entry_item.get("item_id") or "")) == target_id:
-                        matched_history_id = row_id
-                        matched_batch_id = str(
-                            entry_item.get("batch_id") or entry.get("batch_id") or ""
-                        )
-                        matched_stale = bool(entry.get("stale"))
-                        break
-                if matched_history_id is not None:
-                    break
-
-            if matched_history_id is None:
+            row = db.execute(
+                "SELECT hi.history_id, hi.batch_id, h.payload "
+                "FROM history_items hi "
+                "JOIN history h ON h.id = hi.history_id "
+                "WHERE hi.path=? AND hi.session_id=? AND hi.item_id=? AND h.visible=1",
+                (*key, target_id),
+            ).fetchone()
+            if row is None:
                 raise LookupError(f"Unknown item ID: {item_id}")
-            if matched_stale:
+            matched_history_id, matched_batch_id, raw_payload = row
+            if json.loads(raw_payload).get("stale"):
                 raise ValueError(f"Item {target_id} belongs to a stale batch")
 
             prev = db.execute(
@@ -460,6 +462,7 @@ class History:
                 ).fetchone()[0]
                 db.execute("DELETE FROM history WHERE path=? AND session_id=?", key)
                 db.execute("DELETE FROM item_replies WHERE path=? AND session_id=?", key)
+                db.execute("DELETE FROM history_items WHERE path=? AND session_id=?", key)
                 return last, cleared_pending
 
             limit = max(0, int(through))
@@ -474,6 +477,10 @@ class History:
             )
             db.execute(
                 "DELETE FROM item_replies WHERE path=? AND session_id=? AND history_id<=?",
+                (*key, limit),
+            )
+            db.execute(
+                "DELETE FROM history_items WHERE path=? AND session_id=? AND history_id<=?",
                 (*key, limit),
             )
             return limit, cleared_pending

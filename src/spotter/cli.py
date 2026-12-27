@@ -1206,12 +1206,19 @@ def _cmd_history(args: argparse.Namespace) -> int:
                 item_kind = item.get("kind", "general")
                 heading = (item.get("heading") or "").strip()
                 quote = (item.get("quote") or "").strip()
+                selector = (item.get("selector") or "").strip()
+                html_snippet = (item.get("html_snippet") or "").strip()
                 label = f"[{item_id}] [{item_status}] [{item_kind}]"
                 if heading:
                     label += f' Section: "{heading}"'
                 print(label)
                 if quote:
-                    print(f'Quote: "{quote}"')
+                    quote_label = "Quote" if item_kind == "text" else "Text"
+                    print(f'{quote_label}: "{quote}"')
+                if selector:
+                    print(f"Selector: {selector}")
+                if html_snippet:
+                    print(f"HTML: {html_snippet}")
                 print(item.get("comment", ""))
                 for rep in item_replies:
                     print(f"-> [{rep.get('status', 'answered')}] {rep.get('message', '')}")

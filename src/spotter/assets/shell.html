@@ -1343,6 +1343,7 @@
         clearHistory.textContent = t("clearHistory");
         clearHistory.hidden = items.length === 0;
         activityCount.textContent = String(items.length);
+        if (totalQuestions === 0) activityFilter = "all";
         activityFilters.hidden = activityCollapsed || totalQuestions === 0;
         filterAllBtn.textContent = t("filterAll") + " · " + totalQuestions;
         filterUnansweredBtn.textContent = t("filterUnanswered") + " · " + unansweredCount;

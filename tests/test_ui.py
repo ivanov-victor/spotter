@@ -429,6 +429,10 @@ def test_stale_feedback_badge_and_resend_button_on_file_change(
     page.locator("#sendBtn").click()
     expect(page.locator("#activityCount")).to_have_text("1")
 
+    # Switch to Unanswered before the file changes; once all items turn stale,
+    # the filter must reset so stale card and Resend remain visible.
+    page.locator("#filterUnansweredBtn").click()
+
     # Modify file on disk before agent polls -> marked stale live via SSE.
     artifact.write_text(
         "<!doctype html><html><body><p id='p1'>Version 2</p></body></html>",

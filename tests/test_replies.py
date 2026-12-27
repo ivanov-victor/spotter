@@ -126,11 +126,12 @@ def test_reply_validation_dedupe_stale_and_clear_counter(tmp_path: Path) -> None
         client.get(f"{url}/poll?timeout=0.01").raise_for_status()
         assert client.post(f"{url}/reply", json={"item_id": "B2.1", "message": "Late"}).status_code == 409
 
-        # Clearing history deletes item_replies and preserves monotonic batch counter (next is B3).
+        # Clearing history deletes item_replies and history_items while preserving batch counter (next is B3).
         client.post("/api/history", json={"path": str(artifact), "clear": True}).raise_for_status()
         hist = client.get(f"{url}/history").raise_for_status().json()
         assert hist["entries"] == []
         assert hist["replies"] == {}
+        assert client.post(f"{url}/reply", json={"item_id": "B1.1", "message": "Gone"}).status_code == 404
 
         b3 = client.post(f"{url}/feedback", json={"general_message": "Third"}).raise_for_status().json()["batch"]
         assert b3["batch_id"] == "B3"
@@ -157,7 +158,15 @@ def test_cli_reply_and_history_formatting(tmp_path: Path, monkeypatch, capsys) -
                         "general_message": "Check this",
                         "items": [
                             {"item_id": "B1.1", "batch_id": "B1", "kind": "general", "comment": "Check this"},
-                            {"item_id": "B1.2", "batch_id": "B1", "kind": "text", "quote": "Hello", "comment": "Why?"},
+                            {
+                                "item_id": "B1.2",
+                                "batch_id": "B1",
+                                "kind": "text",
+                                "quote": "Hello",
+                                "selector": "#intro > p",
+                                "html_snippet": "<p>Hello</p>",
+                                "comment": "Why?",
+                            },
                         ],
                     }
                 ],
@@ -203,3 +212,5 @@ def test_cli_reply_and_history_formatting(tmp_path: Path, monkeypatch, capsys) -
     assert "[B1.1] [answered] [general]" in hist_out
     assert "-> [answered] Checked!" in hist_out
     assert "[B1.2] [received] [text]" in hist_out
+    assert "Selector: #intro > p" in hist_out
+    assert "HTML: <p>Hello</p>" in hist_out
