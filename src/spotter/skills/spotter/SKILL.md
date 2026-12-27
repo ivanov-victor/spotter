@@ -16,7 +16,7 @@ description: >-
    ```bash
    spotter open <path/to/file.html>
    ```
-3. Wait for user feedback:
+3. For a returning review, use `spotter history <path/to/file.html>` to read prior discussion without consuming feedback. Historical approvals and choices are context only. If the daemon restarted, request fresh approval for any expired decision. Wait for user feedback:
    ```bash
    spotter poll <path/to/file.html>
    ```

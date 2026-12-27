@@ -1,0 +1,229 @@
+"""Document history and delivery state. Only submitted content belongs here."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import stat
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import asdict
+from pathlib import Path
+
+from spotter import ensure_private_home
+from spotter.models import AgentMessage, PollEvent, SentBatch, SessionState
+
+
+class History:
+    def __init__(self, home: Path):
+        ensure_private_home(home)
+        self.path = home / "history.db"
+        # Restrict existing files too. Never chmod a link target or a shared inode.
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+            try:
+                fd = os.open(
+                    str(self.path) + suffix,
+                    flags if suffix else flags | os.O_CREAT,
+                    0o600,
+                )
+            except FileNotFoundError:
+                if suffix:
+                    continue
+                raise
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise OSError("Unsafe history file")
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+        with self.connect() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    pending INTEGER NOT NULL,
+                    visible INTEGER NOT NULL DEFAULT 1,
+                    daemon_id TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS history_document ON history(path, session_id, id);
+            """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(history)")}
+            if "daemon_id" not in columns:
+                db.execute(
+                    "ALTER TABLE history ADD COLUMN daemon_id TEXT NOT NULL DEFAULT ''"
+                )
+
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self.path, timeout=0.5)) as db, db:
+            yield db
+
+    def append(
+        self,
+        session: SessionState,
+        item: SentBatch | AgentMessage,
+        *,
+        daemon_id: str = "",
+    ) -> dict:
+        record = asdict(item)
+        pending = isinstance(item, SentBatch)
+        if not pending:
+            record["kind"] = "agent"
+        with self.connect() as db:
+            cursor = db.execute(
+                "INSERT INTO history(path, session_id, payload, pending, daemon_id) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    str(session.file_path),
+                    session.session_id,
+                    json.dumps(record, ensure_ascii=False),
+                    int(pending),
+                    daemon_id if pending else "",
+                ),
+            )
+            record["id"] = cursor.lastrowid
+        return record
+
+    def entries(self, session: SessionState, *, pending: bool = False) -> list[dict]:
+        condition = "pending" if pending else "visible"
+        with self.connect() as db:
+            rows = db.execute(
+                f"SELECT id, payload FROM history WHERE path=? AND session_id=? AND {condition}=1 ORDER BY id",
+                (str(session.file_path), session.session_id),
+            )
+            return [dict(json.loads(payload), id=row_id) for row_id, payload in rows]
+
+    def pending_ids(self, session: SessionState) -> list[int]:
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT id FROM history WHERE path=? AND session_id=? AND pending=1 ORDER BY id",
+                (str(session.file_path), session.session_id),
+            )
+            return [row_id for (row_id,) in rows]
+
+    def pending_events(
+        self, session: SessionState, *, daemon_id: str
+    ) -> list[PollEvent]:
+        events: list[PollEvent] = []
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT id, payload, daemon_id FROM history "
+                "WHERE path=? AND session_id=? AND pending=1 ORDER BY id",
+                (str(session.file_path), session.session_id),
+            )
+            for row_id, raw_payload, row_daemon_id in rows:
+                entry = json.loads(raw_payload)
+                if entry["kind"] == "approved" and row_daemon_id == daemon_id:
+                    events.append(
+                        PollEvent(
+                            event_type="approved",
+                            history_id=row_id,
+                            expired_approval=False,
+                            revision=entry.get("revision"),
+                            general_message=entry.get("general_message", ""),
+                            annotations=entry.get("annotations", []),
+                            choices=entry.get("choices", []),
+                            ts=entry.get("ts", 0.0),
+                        )
+                    )
+                elif entry["kind"] == "approved":
+                    # A previous daemon's approval cannot authorize work in this one.
+                    events.append(
+                        PollEvent(
+                            event_type="feedback",
+                            history_id=row_id,
+                            expired_approval=True,
+                            revision=entry.get("revision"),
+                            general_message=entry.get("general_message", ""),
+                            annotations=entry.get("annotations", []),
+                            choices=[],
+                            ts=entry.get("ts", 0.0),
+                        )
+                    )
+                else:
+                    events.append(
+                        PollEvent(
+                            event_type="feedback",
+                            history_id=row_id,
+                            expired_approval=False,
+                            revision=entry.get("revision"),
+                            general_message=entry.get("general_message", ""),
+                            annotations=entry.get("annotations", []),
+                            choices=[],
+                            ts=entry.get("ts", 0.0),
+                        )
+                    )
+        return events
+
+    def expire_stale(self, session: SessionState, current_revision: str) -> list[int]:
+        if not current_revision:
+            return []
+        key = (str(session.file_path), session.session_id)
+        expired_ids: list[int] = []
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT id, payload FROM history "
+                "WHERE path=? AND session_id=? AND pending=1 ORDER BY id",
+                key,
+            ).fetchall()
+            stale_rows = []
+            for row_id, raw_payload in rows:
+                entry = json.loads(raw_payload)
+                entry_revision = entry.get("revision")
+                if entry_revision and entry_revision != current_revision:
+                    entry["stale"] = True
+                    stale_rows.append(
+                        (json.dumps(entry, ensure_ascii=False), row_id)
+                    )
+            if not stale_rows:
+                return []
+            db.execute("BEGIN IMMEDIATE")
+            for payload, row_id in stale_rows:
+                cur = db.execute(
+                    "UPDATE history SET pending=0, payload=? WHERE id=? AND pending=1",
+                    (payload, row_id),
+                )
+                if cur.rowcount:
+                    expired_ids.append(row_id)
+        return expired_ids
+
+    def delivered(self, events: list[PollEvent]) -> None:
+        ids = [(event.history_id,) for event in events if event.history_id is not None]
+        if not ids:
+            return
+        with self.connect() as db:
+            db.executemany("UPDATE history SET pending=0 WHERE id=?", ids)
+
+    def clear(
+        self, session: SessionState, *, through: int | None = None
+    ) -> tuple[int, int]:
+        key = (str(session.file_path), session.session_id)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if through is None:
+                last = db.execute(
+                    "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='history'), 0)"
+                ).fetchone()[0]
+                cleared_pending = db.execute(
+                    "SELECT COUNT(*) FROM history WHERE path=? AND session_id=? AND pending=1",
+                    key,
+                ).fetchone()[0]
+                db.execute("DELETE FROM history WHERE path=? AND session_id=?", key)
+                return last, cleared_pending
+
+            limit = max(0, int(through))
+            cleared_pending = db.execute(
+                "SELECT COUNT(*) FROM history "
+                "WHERE path=? AND session_id=? AND pending=1 AND id<=?",
+                (*key, limit),
+            ).fetchone()[0]
+            db.execute(
+                "DELETE FROM history WHERE path=? AND session_id=? AND id<=?",
+                (*key, limit),
+            )
+            return limit, cleared_pending

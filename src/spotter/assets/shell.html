@@ -243,6 +243,14 @@
       border-bottom: 1px solid var(--border);
     }
 
+    .activity-toolbar { display: flex; align-items: center; }
+    #clearHistory {
+      margin-right: 10px;
+      padding: 4px 7px;
+      color: var(--text-muted);
+      font-size: 11px;
+    }
+    #clearHistory:hover { color: var(--text); }
     .activity-header {
       width: 100%;
       display: flex;
@@ -300,6 +308,35 @@
 
     .feed-item.sent {
       border-left: 3px solid var(--green);
+    }
+
+    .feed-item.stale {
+      border-left: 3px solid var(--amber, #d97706);
+      opacity: 0.92;
+    }
+
+    .feed-stale {
+      margin-top: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--amber, #d97706);
+    }
+
+    .resend-btn {
+      padding: 2px 7px;
+      font-size: 11px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    .resend-btn:hover {
+      border-color: var(--accent);
     }
 
     .history-entry {
@@ -666,10 +703,13 @@
 
       <aside class="sidebar">
         <div class="panel-section">
-          <button id="activityToggle" class="activity-header" type="button">
-            <span id="activityTitle"></span>
-            <span id="activityCount" class="count-pill">0</span>
-          </button>
+          <div class="activity-toolbar">
+            <button id="activityToggle" class="activity-header" type="button">
+              <span id="activityTitle"></span>
+              <span id="activityCount" class="count-pill">0</span>
+            </button>
+            <button id="clearHistory" type="button" hidden></button>
+          </div>
           <div id="activityBody" class="activity-body collapsed"></div>
         </div>
 
@@ -715,6 +755,11 @@
           working: "Working",
           offline: "Offline",
           activity: "History and replies",
+          clearHistory: "Clear",
+          confirmClear: "Clear the history for this file? This cannot be undone. The HTML and drafts will be kept.",
+          confirmClearPending: "Clear the history for this file and cancel {n} queued submission(s)? This cannot be undone. The HTML and drafts will be kept.",
+          staleBadge: "Stale · file changed",
+          resendBtn: "Send again",
           drafts: "Draft notes",
           general: "General message",
           showSource: "Show in document",
@@ -737,6 +782,7 @@
           sentApproved: "Approved",
           sentToast: "Feedback sent to agent.",
           staleApproval: "File changed. Review the updated page and approve again.",
+          staleFeedback: "File changed. Review the updated page and send again.",
           approvedToast: "Artifact approved. Review complete.",
           errorEmpty: "Add at least one annotation or general comment.",
           choicesTitle: "Selected",
@@ -757,6 +803,11 @@
           working: "В работе",
           offline: "Офлайн",
           activity: "История и ответы",
+          clearHistory: "Очистить",
+          confirmClear: "Очистить историю этого файла? Отменить удаление нельзя. HTML и черновики сохранятся.",
+          confirmClearPending: "Очистить историю этого файла и отменить необработанные вопросы в очереди ({n})? Отменить удаление нельзя. HTML и черновики сохранятся.",
+          staleBadge: "Устарело · файл изменился",
+          resendBtn: "Отправить снова",
           drafts: "Черновики заметок",
           general: "Общее сообщение",
           showSource: "Показать в документе",
@@ -779,6 +830,7 @@
           sentApproved: "Одобрено",
           sentToast: "Правки отправлены агенту.",
           staleApproval: "Файл изменился. Проверьте обновлённую страницу и подтвердите ещё раз.",
+          staleFeedback: "Файл изменился. Проверьте обновлённую страницу и отправьте ещё раз.",
           approvedToast: "Артефакт одобрен. Ревью завершено.",
           errorEmpty: "Добавьте хотя бы одну заметку или общий комментарий.",
           choicesTitle: "Выбрано",
@@ -886,6 +938,10 @@
       let agentStatus = boot.initialStatus || "offline";
       let agentMessages = Array.isArray(boot.agentMessages) ? boot.agentMessages.slice() : [];
       let sentHistory = Array.isArray(boot.sentHistory) ? boot.sentHistory.slice() : [];
+      let pendingIds = new Set(Array.isArray(boot.pendingIds) ? boot.pendingIds : []);
+      let deliveredIds = new Set();
+      let staleIds = new Set();
+      let clearedThrough = 0;
 
       const iframe = document.getElementById("artifact");
       const fileNameEl = document.getElementById("fileName");
@@ -896,6 +952,7 @@
       const statusBadge = document.getElementById("statusBadge");
       const statusLabel = document.getElementById("statusLabel");
       const activityToggle = document.getElementById("activityToggle");
+      const clearHistory = document.getElementById("clearHistory");
       const activityTitle = document.getElementById("activityTitle");
       const activityCount = document.getElementById("activityCount");
       const activityBody = document.getElementById("activityBody");
@@ -1007,11 +1064,42 @@
         return entry;
       }
 
+      function applyHistoryClear(through) {
+        if (!Number.isSafeInteger(through) || through <= clearedThrough) return;
+        clearedThrough = through;
+        agentMessages = agentMessages.filter(item => item.id > through);
+        sentHistory = sentHistory.filter(item => item.id > through);
+        for (const set of [pendingIds, deliveredIds, staleIds]) {
+          for (const id of Array.from(set)) {
+            if (id <= through) set.delete(id);
+          }
+        }
+        renderActivity();
+      }
+
+      function recordSubmittedBatch(batch) {
+        if (!batch || (clearedThrough && batch.id <= clearedThrough)) return;
+        if (batch.id !== undefined && staleIds.has(batch.id)) {
+          batch.stale = true;
+        }
+        sentHistory.push(batch);
+        if (
+          batch.id !== undefined &&
+          !deliveredIds.has(batch.id) &&
+          !staleIds.has(batch.id)
+        ) {
+          pendingIds.add(batch.id);
+        }
+        activityCollapsed = false;
+      }
+
       function renderActivity() {
         const items = [];
         agentMessages.forEach((m) => items.push({ type: "agent", ts: m.ts || 0, text: m.text }));
         sentHistory.forEach((b) => items.push({
           type: "sent",
+          id: b.id,
+          stale: Boolean(b.stale),
           ts: b.ts || 0,
           kind: b.kind,
           general_message: b.general_message,
@@ -1021,13 +1109,15 @@
         items.sort((a, b) => a.ts - b.ts);
 
         activityTitle.textContent = t("activity");
+        clearHistory.textContent = t("clearHistory");
+        clearHistory.hidden = items.length === 0;
         activityCount.textContent = String(items.length);
         activityBody.classList.toggle("collapsed", activityCollapsed);
         activityBody.innerHTML = "";
 
         items.forEach((item) => {
           const el = document.createElement("div");
-          el.className = "feed-item " + item.type;
+          el.className = "feed-item " + item.type + (item.stale ? " stale" : "");
 
           const meta = document.createElement("div");
           meta.className = "feed-meta";
@@ -1049,6 +1139,38 @@
             if (item.general_message) body.appendChild(historyEntry(item.general_message));
             for (const annotation of item.annotations) {
               body.appendChild(historyEntry(annotation.comment, annotation));
+            }
+            if (item.stale) {
+              const staleRow = document.createElement("div");
+              staleRow.className = "feed-stale";
+              const staleLabel = document.createElement("span");
+              staleLabel.textContent = t("staleBadge");
+              staleRow.appendChild(staleLabel);
+              if (item.general_message || (item.annotations && item.annotations.length > 0)) {
+                const resendBtn = document.createElement("button");
+                resendBtn.type = "button";
+                resendBtn.className = "resend-btn";
+                resendBtn.textContent = t("resendBtn");
+                resendBtn.addEventListener("click", async () => {
+                  resendBtn.disabled = true;
+                  try {
+                    const resendPayload = {
+                      general_message: item.general_message || "",
+                      annotations: item.annotations || []
+                    };
+                    if (displayedRevision) resendPayload.revision = displayedRevision;
+                    const res = await apiPost("feedback", resendPayload);
+                    recordSubmittedBatch(res.batch);
+                    renderActivity();
+                    showToast(t("sentToast"), false);
+                  } catch (err) {
+                    showToast(String(err), true);
+                    resendBtn.disabled = false;
+                  }
+                });
+                staleRow.appendChild(resendBtn);
+              }
+              body.appendChild(staleRow);
             }
           }
           el.append(meta, body);
@@ -1316,9 +1438,9 @@
           },
           body: JSON.stringify(payload)
         });
-        if (resp.status === 409 && endpoint === "approve") {
+        if (resp.status === 409 && (endpoint === "approve" || endpoint === "feedback")) {
           reloadIframe();
-          throw new Error(t("staleApproval"));
+          throw new Error(t(endpoint === "approve" ? "staleApproval" : "staleFeedback"));
         }
         if (!resp.ok) {
           const text = await resp.text();
@@ -1362,7 +1484,11 @@
             form_id: formId || "",
             kind: kind || ""
           }))
-        } : { general_message: text.trim(), annotations };
+        } : {
+          general_message: text.trim(),
+          annotations,
+          ...(displayedRevision ? { revision: displayedRevision } : {})
+        };
 
         sendBtn.disabled = true;
         approveBtn.disabled = true;
@@ -1382,10 +1508,7 @@
             approvedAwaitingReload = getActiveChoices().length === 0;
             renderChoices();
           }
-          if (res.batch) {
-            sentHistory.push(res.batch);
-            activityCollapsed = false;
-          }
+          recordSubmittedBatch(res.batch);
           renderDrafts();
           renderActivity();
           postToIframe({ type: "spotter:highlight", selector: null, scrollIntoView: false });
@@ -1431,6 +1554,33 @@
         renderTexts();
         postToIframe({ type: "spotter:set_lang", lang });
       });
+      clearHistory.addEventListener("click", async () => {
+        let maxId = 0;
+        for (const item of agentMessages) {
+          if (Number.isSafeInteger(item.id) && item.id > maxId) maxId = item.id;
+        }
+        for (const item of sentHistory) {
+          if (Number.isSafeInteger(item.id) && item.id > maxId) maxId = item.id;
+        }
+        for (const id of pendingIds) {
+          if (Number.isSafeInteger(id) && id > maxId) maxId = id;
+        }
+        const queued = Array.from(pendingIds).filter((id) => id <= maxId).length;
+        const prompt = queued > 0
+          ? t("confirmClearPending").replace("{n}", String(queued))
+          : t("confirmClear");
+        if (!window.confirm(prompt + "\n\n" + boot.filePath)) return;
+        clearHistory.disabled = true;
+        try {
+          const result = await apiPost("history/clear", maxId > 0 ? { through: maxId } : {});
+          applyHistoryClear(result.through);
+        } catch (err) {
+          showToast(String(err), true);
+        } finally {
+          clearHistory.disabled = false;
+        }
+      });
+
       activityToggle.addEventListener("click", () => {
         activityCollapsed = !activityCollapsed;
         renderActivity();
@@ -1642,10 +1792,45 @@
           }
         } catch (_) {}
       });
+      es.addEventListener("history_cleared", (ev) => {
+        try {
+          applyHistoryClear(JSON.parse(ev.data)?.through);
+        } catch (_) {}
+      });
+      es.addEventListener("history_delivered", (ev) => {
+        try {
+          const ids = JSON.parse(ev.data)?.ids;
+          if (Array.isArray(ids)) {
+            for (const id of ids) {
+              deliveredIds.add(id);
+              pendingIds.delete(id);
+            }
+          }
+        } catch (_) {}
+      });
+      es.addEventListener("history_stale", (ev) => {
+        try {
+          const ids = JSON.parse(ev.data)?.ids;
+          if (!Array.isArray(ids) || ids.length === 0) return;
+          const staleSet = new Set(ids);
+          let changed = false;
+          for (const id of staleSet) {
+            staleIds.add(id);
+            pendingIds.delete(id);
+          }
+          for (const item of sentHistory) {
+            if (staleSet.has(item.id) && !item.stale) {
+              item.stale = true;
+              changed = true;
+            }
+          }
+          if (changed) renderActivity();
+        } catch (_) {}
+      });
       es.addEventListener("agent_message", (ev) => {
         try {
           const data = JSON.parse(ev.data);
-          if (data && data.text) {
+          if (data && data.text && (!clearedThrough || data.id > clearedThrough)) {
             agentMessages.push(data);
             activityCollapsed = false;
             renderActivity();

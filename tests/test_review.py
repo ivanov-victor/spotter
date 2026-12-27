@@ -89,7 +89,7 @@ def test_stale_page_cannot_approve(review):
 
 
 @pytest.mark.parametrize("reopen", [True, False])
-def test_change_before_poll_preserves_notes_only(review, reopen):
+def test_change_before_poll_marks_submission_stale(review, reopen):
     client, artifact, url = review
     client.post(
         url + "/approve", json={"message": "V1", "choices": [{"label": "A"}]}
@@ -100,12 +100,10 @@ def test_change_before_poll_preserves_notes_only(review, reopen):
             "/api/sessions/open", json={"path": str(artifact)}
         ).raise_for_status()
     data = poll(client, url)
-    assert data["status"] == "feedback"
-    assert data["approval_invalidated"] == "artifact_changed"
-    assert "Request approval" in _format_poll_output(data, artifact)
-    assert data["general_message"] == "V1"
-    assert data["revision"] != data["approved_revision"]
-    assert "choices" not in data
+    assert data["status"] == "waiting"
+    entries = client.get(url + "/history").raise_for_status().json()["entries"]
+    assert entries[0]["general_message"] == "V1"
+    assert entries[0]["stale"] is True
 
 
 def test_identical_group_names_across_forms(review):
@@ -126,3 +124,32 @@ def test_identical_group_names_across_forms(review):
         ("id:header", "blue"),
         ("id:footer", "green"),
     ]
+
+
+def test_stale_page_cannot_submit_feedback(review):
+    client, artifact, url = review
+    old_revision = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    artifact.write_bytes(b"<p>V2</p>\r\n")
+    assert (
+        client.post(
+            url + "/feedback",
+            json={"general_message": "for v1", "revision": old_revision},
+        ).status_code
+        == 409
+    )
+    assert poll(client, url)["status"] == "waiting"
+
+    current = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    client.post(
+        url + "/feedback",
+        json={"general_message": "for v2", "revision": current},
+    ).raise_for_status()
+    assert poll(client, url)["general_message"] == "for v2"
+
+    # Unreadable/deleted file refuses feedback instead of saving revision=None.
+    artifact.unlink()
+    assert (
+        client.post(url + "/feedback", json={"general_message": "after unlink"}).status_code
+        == 409
+    )
+    assert poll(client, url)["status"] == "waiting"

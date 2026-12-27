@@ -13,12 +13,12 @@ import os
 import re
 import secrets
 import socket
+import sqlite3
 import time
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import asdict
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -33,11 +33,14 @@ from fastapi.responses import (
     StreamingResponse,
 )
 
-from spotter import compute_code_hash
+from spotter import compute_code_hash, ensure_private_home
+from spotter.history import History
 from spotter.models import (
     AgentMessage,
     ApproveRequest,
+    ClearHistoryRequest,
     FeedbackRequest,
+    HistoryRequest,
     OpenSessionRequest,
     PollEvent,
     SayRequest,
@@ -707,11 +710,30 @@ def create_app(
 
     local_shutdown_event = shutdown_event if shutdown_event is not None else asyncio.Event()
     daemon_code_hash = compute_code_hash()
+    daemon_instance_id = uuid.uuid4().hex
     cached_shell_html = (ASSETS_DIR / "shell.html").read_text(encoding="utf-8")
     cached_inject_js = (ASSETS_DIR / "inject.js").read_text(encoding="utf-8")
     viewer_token = secrets.token_urlsafe(32)
     view_cookie_name = f"{_VIEW_COOKIE_PREFIX}{port}"
     sessions: dict[str, SessionState] = {}
+    history_home = get_spotter_home()
+    history: History | None = None
+    history_init = asyncio.Lock()
+
+    async def run_history(
+        operation: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> Any:
+        # Lazy setup keeps health checks available even when SQLite cannot open.
+        nonlocal history
+        if history is None:
+            async with history_init:
+                if history is None:
+                    try:
+                        history = await asyncio.to_thread(History, history_home)
+                    except OSError as exc:
+                        raise sqlite3.OperationalError("Cannot secure history files") from exc
+        return await asyncio.to_thread(operation, history, *args, **kwargs)
+
     launch_keys: dict[str, tuple[str, float]] = {}
     browser_sessions: deque[str] = deque(maxlen=_MAX_BROWSER_SESSIONS)
     last_activity: dict[str, float] = {"ts": time.monotonic()}
@@ -796,18 +818,75 @@ def create_app(
             return 0
         return count_artifact_scripts(text)
 
-    def drain_pending_events(session: SessionState) -> dict[str, Any] | None:
-        """Drain queued events, merging consecutive feedback batches cleanly."""
-        if not session.pending_events:
-            session.event_signal.clear()
-            return None
+    async def _is_disconnected(
+        request: Request, disconnect_task: asyncio.Task[None] | None
+    ) -> bool:
+        if disconnect_task is not None:
+            return disconnect_task.done()
+        return await request.is_disconnected()
 
-        events = list(session.pending_events)
-        session.pending_events.clear()
-        session.event_signal.clear()
+    async def _expire_stale_locked(
+        session: SessionState, current_revision: str
+    ) -> list[int]:
+        if not current_revision:
+            return []
+        stale_ids = await run_history(
+            History.expire_stale, session, current_revision
+        )
+        if stale_ids:
+            _broadcast(session, "history_stale", {"ids": stale_ids})
+        return stale_ids
 
-        closed_events = [ev for ev in events if ev.event_type == "closed"]
-        actions = [ev for ev in events if ev.event_type != "closed"]
+    async def drain_pending_events(
+        session: SessionState,
+        request: Request,
+        cancel: asyncio.Event,
+        disconnect_task: asyncio.Task[None] | None,
+    ) -> dict[str, Any] | None:
+        async with session.history_lock:
+            if local_shutdown_event.is_set():
+                return {"status": "closed", "file": str(session.file_path)}
+            if cancel.is_set():
+                return {"status": "superseded", "file": str(session.file_path)}
+            if await _is_disconnected(request, disconnect_task):
+                return {"status": "disconnected", "file": str(session.file_path)}
+            return await drain_locked(session, request, cancel, disconnect_task)
+
+    async def drain_locked(
+        session: SessionState,
+        request: Request,
+        cancel: asyncio.Event,
+        disconnect_task: asyncio.Task[None] | None,
+    ) -> dict[str, Any] | None:
+        """Drain queued events from SQLite, merging consecutive feedback batches cleanly."""
+        current_revision = _artifact_revision(session.file_path)
+        await _expire_stale_locked(session, current_revision)
+        actions = await run_history(
+            History.pending_events, session, daemon_id=daemon_instance_id
+        )
+
+        # Re-check liveness after SQLite reads and right before committing delivery.
+        if local_shutdown_event.is_set():
+            return {"status": "closed", "file": str(session.file_path)}
+        if cancel.is_set():
+            return {"status": "superseded", "file": str(session.file_path)}
+        if await _is_disconnected(request, disconnect_task):
+            return {"status": "disconnected", "file": str(session.file_path)}
+
+        if actions:
+            # Re-check artifact revision right before committing delivery.
+            latest_revision = _artifact_revision(session.file_path)
+            if not latest_revision:
+                actions = [ev for ev in actions if not ev.revision]
+            elif latest_revision != current_revision:
+                current_revision = latest_revision
+                await _expire_stale_locked(session, current_revision)
+                actions = [
+                    ev
+                    for ev in actions
+                    if not ev.revision or ev.revision == current_revision
+                ]
+
         if actions:
             last = actions[-1]
             result: dict[str, Any] = {
@@ -820,41 +899,51 @@ def create_app(
                 ),
                 "annotations": [ann for ev in actions for ann in ev.annotations],
             }
-            session.last_feedback_delivered_at = time.time()
             if last.event_type == "approved":
-                revision = _artifact_revision(session.file_path)
-                if revision and last.revision == revision:
+                if current_revision and last.revision == current_revision:
                     # A correction or a version change starts a fresh set of decisions.
                     approvals = []
                     for ev in reversed(actions):
-                        if ev.event_type != "approved" or ev.revision != revision:
+                        if ev.event_type != "approved" or ev.revision != current_revision:
                             break
                         approvals.append(ev)
                     result.update(
                         status="approved",
-                        revision=revision,
+                        revision=current_revision,
                         choices=_merge_choices(approvals[::-1]),
                     )
-                    return result
-                result.update(
-                    approval_invalidated="artifact_changed",
-                    approved_revision=last.revision,
-                    revision=revision,
-                )
+                else:
+                    result.update(
+                        approval_invalidated="artifact_changed",
+                        approved_revision=last.revision,
+                        revision=current_revision,
+                    )
             elif any(ev.event_type == "approved" for ev in actions):
                 result["approval_invalidated"] = "later_feedback"
-            if closed_events:
-                # Preserve tab-close notification for the next poll cycle after feedback is handled.
-                session.pending_events.append(closed_events[-1])
+            elif any(ev.expired_approval for ev in actions):
+                result["approval_invalidated"] = "daemon_restarted"
+            # Build the result before committing. On failure the queue stays retryable.
+            await run_history(History.delivered, actions)
+            delivered_ids = [
+                ev.history_id for ev in actions if ev.history_id is not None
+            ]
+            if delivered_ids:
+                _broadcast(session, "history_delivered", {"ids": delivered_ids})
+            session.last_feedback_delivered_at = time.time()
+            if result["status"] == "approved":
+                session.pending_close = False
+            if session.pending_close:
                 session.event_signal.set()
+            else:
+                session.event_signal.clear()
             return result
 
-        if closed_events:
-            return {
-                "status": "closed",
-                "file": str(session.file_path),
-            }
+        if session.pending_close:
+            session.pending_close = False
+            session.event_signal.clear()
+            return {"status": "closed", "file": str(session.file_path)}
 
+        session.event_signal.clear()
         return None
 
     async def file_watcher_loop() -> None:
@@ -888,6 +977,11 @@ def create_app(
                         continue
                     session.last_mtime_ns = stat_result.st_mtime_ns
                     session.last_size = stat_result.st_size
+                    with contextlib.suppress(sqlite3.Error):
+                        async with session.history_lock:
+                            current_revision = _artifact_revision(session.file_path)
+                            if current_revision:
+                                await _expire_stale_locked(session, current_revision)
                     _broadcast(
                         session,
                         "reload",
@@ -933,6 +1027,13 @@ def create_app(
             await asyncio.gather(watcher_task, idle_task, return_exceptions=True)
 
     app = FastAPI(title="Spotter Daemon", lifespan=lifespan)
+
+    @app.exception_handler(sqlite3.Error)
+    async def history_error(_request: Request, _exc: sqlite3.Error) -> JSONResponse:
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "History database unavailable. Please retry."},
+        )
 
     @app.middleware("http")
     async def validate_host(request: Request, call_next: Callable[[Request], Any]) -> Any:
@@ -983,7 +1084,10 @@ def create_app(
                 raw_secret=secrets.token_urlsafe(24),
                 channel_token=secrets.token_urlsafe(24),
             )
-            sessions[sid] = session
+            if await run_history(History.pending_ids, session):
+                session.event_signal.set()
+            # A concurrent open may already have published the live queue.
+            session = sessions.setdefault(sid, session)
         else:
             changed = (
                 session.last_mtime_ns is not None
@@ -1005,11 +1109,12 @@ def create_app(
                 session.close_timer = None
             if not session.sse_queues:
                 session.had_viewer = False
-            session.pending_events = [
-                ev for ev in session.pending_events if ev.event_type != "closed"
-            ]
-            if not session.pending_events:
-                session.event_signal.clear()
+            session.pending_close = False
+            if changed:
+                async with session.history_lock:
+                    current_revision = _artifact_revision(session.file_path)
+                    if current_revision:
+                        await _expire_stale_locked(session, current_revision)
             if changed and session.sse_queues:
                 _broadcast(
                     session,
@@ -1071,6 +1176,12 @@ def create_app(
         shell_html = cached_shell_html
         initial_status = session.agent_status()
         session.last_broadcast_status = initial_status
+        async with session.history_lock:
+            current_revision = _artifact_revision(session.file_path)
+            if current_revision:
+                await _expire_stale_locked(session, current_revision)
+            records = await run_history(History.entries, session)
+            pending_ids = await run_history(History.pending_ids, session)
         bootstrap = {
             "sessionId": session.session_id,
             "rawBasePath": f"/raw-s/{session.session_id}/{session.raw_secret}/",
@@ -1081,8 +1192,9 @@ def create_app(
             "initialStatus": initial_status,
             "allowLocalJs": session.allow_local_js,
             "scriptCount": _read_script_count(session),
-            "agentMessages": [asdict(m) for m in session.agent_messages],
-            "sentHistory": [asdict(b) for b in session.sent_history],
+            "agentMessages": [r for r in records if r["kind"] == "agent"],
+            "sentHistory": [r for r in records if r["kind"] != "agent"],
+            "pendingIds": pending_ids,
         }
         bootstrap_json = json.dumps(bootstrap, ensure_ascii=False).replace("<", "\\u003c")
         rendered = shell_html.replace("__SPOTTER_BOOTSTRAP_DATA__", bootstrap_json, 1)
@@ -1238,7 +1350,7 @@ def create_app(
                 await asyncio.sleep(max(0.0, resolved_close_grace))
                 if len(session.sse_queues) == 0 and session.had_viewer:
                     session.had_viewer = False
-                    session.pending_events.append(PollEvent(event_type="closed"))
+                    session.pending_close = True
                     session.event_signal.set()
             except asyncio.CancelledError:
                 return
@@ -1249,11 +1361,7 @@ def create_app(
             if session.close_timer is not None and not session.close_timer.done():
                 session.close_timer.cancel()
                 session.close_timer = None
-            session.pending_events = [
-                ev for ev in session.pending_events if ev.event_type != "closed"
-            ]
-            if not session.pending_events:
-                session.event_signal.clear()
+            session.pending_close = False
 
             try:
                 initial_status = session.agent_status()
@@ -1324,6 +1432,62 @@ def create_app(
         _broadcast(session, "settings", payload)
         return {"ok": True, **payload}
 
+    @app.get("/api/sessions/{session_id}/history", dependencies=[Depends(verify_api_auth)])
+    async def read_history(session_id: str) -> dict[str, Any]:
+        return await document_history(get_session_or_404(session_id), clear=False)
+
+    @app.post("/api/sessions/{session_id}/history/clear", dependencies=[Depends(verify_viewer_api_auth)])
+    async def clear_history(
+        session_id: str, req: ClearHistoryRequest | None = None
+    ) -> dict[str, Any]:
+        return await document_history(
+            get_session_or_404(session_id),
+            clear=True,
+            through=req.through if req is not None else None,
+        )
+
+    @app.post("/api/history", dependencies=[Depends(verify_api_auth)])
+    async def history_by_path(req: HistoryRequest) -> dict[str, Any]:
+        path = Path(req.path)
+        if not path.is_absolute() or "\x00" in req.path:
+            raise HTTPException(status_code=400, detail="Expected an absolute history path")
+        sid = compute_session_id(path)
+        # Never register removed documents as viewable sessions.
+        session = sessions.get(sid)
+        if session is None or session.file_path != path:
+            session = SessionState(session_id=sid, file_path=path)
+        return await document_history(session, clear=req.clear)
+
+    async def document_history(
+        session: SessionState, *, clear: bool, through: int | None = None
+    ) -> dict[str, Any]:
+        if not clear:
+            entries = await run_history(History.entries, session)
+            return {"file": str(session.file_path), "entries": entries}
+        async with session.history_lock:
+            cleared_through, cleared_pending = await run_history(
+                History.clear, session, through=through
+            )
+            has_remaining = bool(await run_history(History.pending_ids, session))
+            if not session.pending_close and not has_remaining:
+                session.event_signal.clear()
+        _broadcast(session, "history_cleared", {"through": cleared_through})
+        return {"through": cleared_through, "cleared_pending": cleared_pending}
+
+    async def enqueue_batch(session: SessionState, batch: SentBatch) -> dict[str, Any]:
+        async with session.history_lock:
+            try:
+                record = await run_history(
+                    History.append, session, batch, daemon_id=daemon_instance_id
+                )
+            except asyncio.CancelledError:
+                # If the worker thread committed SQLite just as this task was cancelled,
+                # wake any waiting poller so it re-checks SQLite immediately.
+                session.event_signal.set()
+                raise
+            session.event_signal.set()
+        return {"ok": True, "batch": record}
+
     @app.post("/api/sessions/{session_id}/feedback", dependencies=[Depends(verify_viewer_api_auth)])
     async def submit_feedback(session_id: str, req: FeedbackRequest) -> dict[str, Any]:
         session = get_session_or_404(session_id)
@@ -1331,22 +1495,20 @@ def create_app(
         annotations = [item.model_dump() for item in req.annotations]
         if not general_message and not annotations:
             raise HTTPException(status_code=400, detail="Empty feedback batch")
+        revision = _artifact_revision(session.file_path)
+        if not revision or (req.revision is not None and req.revision != revision):
+            raise HTTPException(
+                status_code=409,
+                detail="Artifact changed. Review it again before sending feedback.",
+            )
 
         batch = SentBatch(
             kind="feedback",
             general_message=general_message,
             annotations=annotations,
+            revision=revision,
         )
-        session.sent_history.append(batch)
-        session.pending_events.append(
-            PollEvent(
-                event_type="feedback",
-                general_message=general_message,
-                annotations=annotations,
-            )
-        )
-        session.event_signal.set()
-        return {"ok": True, "batch": asdict(batch)}
+        return await enqueue_batch(session, batch)
 
     @app.post("/api/sessions/{session_id}/approve", dependencies=[Depends(verify_viewer_api_auth)])
     async def approve_session(session_id: str, req: ApproveRequest) -> dict[str, Any]:
@@ -1364,19 +1526,9 @@ def create_app(
             general_message=message,
             annotations=annotations,
             choices=choices,
+            revision=revision,
         )
-        session.sent_history.append(batch)
-        session.pending_events.append(
-            PollEvent(
-                event_type="approved",
-                revision=revision,
-                general_message=message,
-                annotations=annotations,
-                choices=choices,
-            )
-        )
-        session.event_signal.set()
-        return {"ok": True, "batch": asdict(batch)}
+        return await enqueue_batch(session, batch)
 
     @app.get("/api/sessions/{session_id}/poll", dependencies=[Depends(verify_api_auth)])
     async def poll_session(
@@ -1410,7 +1562,9 @@ def create_app(
             if cancel_event.is_set():
                 return {"status": "superseded", "file": str(session.file_path)}
 
-            immediate = drain_pending_events(session)
+            immediate = await drain_pending_events(
+                session, request, cancel_event, disconnect_task
+            )
             if immediate is not None:
                 return immediate
 
@@ -1428,7 +1582,9 @@ def create_app(
                 if cancel_event.is_set():
                     return {"status": "superseded", "file": str(session.file_path)}
 
-                drained = drain_pending_events(session)
+                drained = await drain_pending_events(
+                    session, request, cancel_event, disconnect_task
+                )
                 if drained is not None:
                     return drained
 
@@ -1482,8 +1638,9 @@ def create_app(
         if not text:
             raise HTTPException(status_code=400, detail="Message cannot be empty")
         msg = AgentMessage(text=text, ts=time.time())
-        session.agent_messages.append(msg)
-        _broadcast(session, "agent_message", {"text": msg.text, "ts": msg.ts})
+        async with session.history_lock:
+            record = await run_history(History.append, session, msg)
+        _broadcast(session, "agent_message", record)
         return {"ok": True}
 
     @app.post("/api/shutdown", dependencies=[Depends(verify_api_auth)])
@@ -1524,9 +1681,7 @@ def _write_daemon_json_atomic(path: Path, payload: dict[str, Any]) -> None:
 def run_daemon() -> None:
     """Start the background uvicorn daemon and publish ~/.spotter/daemon.json."""
     spotter_home = get_spotter_home()
-    spotter_home.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(spotter_home, 0o700)
+    ensure_private_home(spotter_home)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

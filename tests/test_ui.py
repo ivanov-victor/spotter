@@ -1,0 +1,458 @@
+"""End-to-end browser UI tests for Spotter's review shell and overlay."""
+
+from __future__ import annotations
+
+import socket
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+import httpx
+import pytest
+import uvicorn
+from playwright.sync_api import Page, expect
+
+from spotter.daemon import create_app
+
+pytestmark = pytest.mark.ui
+
+_API_TOKEN = "ui-token"
+
+
+@dataclass
+class SpotterServer:
+    """Handle for interacting with a live in-process Spotter daemon."""
+
+    base_url: str
+    tmp_path: Path
+    _paths: dict[str, Path]
+
+    def _headers(self) -> dict[str, str]:
+        return {"X-Spotter-Token": _API_TOKEN}
+
+    def open_artifact(
+        self, html: str, name: str = "plan.html"
+    ) -> tuple[Path, str, str]:
+        artifact = self.tmp_path / name
+        artifact.write_text(html, encoding="utf-8")
+        resp = httpx.post(
+            f"{self.base_url}/api/sessions/open",
+            headers=self._headers(),
+            json={"path": str(artifact)},
+            timeout=5.0,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        sid = data["session_id"]
+        self._paths[sid] = artifact
+        return artifact, sid, data["url"]
+
+    def poll(self, session_id: str, timeout: float = 0.05) -> dict:
+        resp = httpx.get(
+            f"{self.base_url}/api/sessions/{session_id}/poll",
+            params={"timeout": str(timeout)},
+            headers=self._headers(),
+            timeout=timeout + 5.0,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+    def say(self, session_id: str, message: str) -> None:
+        resp = httpx.post(
+            f"{self.base_url}/api/sessions/{session_id}/say",
+            headers=self._headers(),
+            json={"message": message},
+            timeout=5.0,
+        )
+        resp.raise_for_status()
+
+    def clear_history_api(self, session_id: str) -> dict:
+        resp = httpx.post(
+            f"{self.base_url}/api/history",
+            headers=self._headers(),
+            json={"path": str(self._paths[session_id]), "clear": True},
+            timeout=5.0,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+
+@pytest.fixture
+def start_spotter(tmp_path: Path) -> Iterator[Callable[..., SpotterServer]]:
+    """Start one or more disposable in-process uvicorn Spotter servers."""
+    active: list[tuple[uvicorn.Server, threading.Thread, socket.socket]] = []
+
+    def _start(*, watch_interval: float = 0.1) -> SpotterServer:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(128)
+        sock.setblocking(False)
+        port = int(sock.getsockname()[1])
+
+        app = create_app(
+            token=_API_TOKEN,
+            port=port,
+            watch_interval=watch_interval,
+            idle_timeout=0,
+        )
+        config = uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=port,
+            access_log=False,
+            log_level="warning",
+            timeout_graceful_shutdown=1.0,
+        )
+        server = uvicorn.Server(config)
+        thread = threading.Thread(
+            target=server.run,
+            kwargs={"sockets": [sock]},
+            daemon=True,
+        )
+        thread.start()
+
+        base_url = f"http://127.0.0.1:{port}"
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            try:
+                resp = httpx.get(f"{base_url}/api/health", timeout=0.5)
+                if resp.status_code == 200 and resp.json().get("ok") is True:
+                    break
+            except httpx.HTTPError:
+                time.sleep(0.05)
+        else:
+            server.should_exit = True
+            thread.join(timeout=2.0)
+            sock.close()
+            raise RuntimeError("Timed out starting live Spotter server")
+
+        active.append((server, thread, sock))
+        return SpotterServer(base_url=base_url, tmp_path=tmp_path, _paths={})
+
+    yield _start
+
+    for server, thread, sock in reversed(active):
+        server.should_exit = True
+        thread.join(timeout=3.0)
+        sock.close()
+
+
+@contextmanager
+def _dialog_controller(page: Page) -> Iterator[dict]:
+    state: dict = {"accept": False, "messages": []}
+
+    def _on_dialog(dialog) -> None:
+        state["messages"].append(dialog.message)
+        if state["accept"]:
+            dialog.accept()
+        else:
+            dialog.dismiss()
+
+    page.on("dialog", _on_dialog)
+    try:
+        yield state
+    finally:
+        page.remove_listener("dialog", _on_dialog)
+
+
+def _open_review(page: Page, launch_url: str) -> None:
+    page.goto(launch_url)
+    expect(page.locator("#approveBtn")).to_be_enabled()
+
+
+def _add_inspect_note(page: Page, selector: str, comment: str) -> None:
+    inspect_btn = page.locator("#inspectBtn")
+    if "active" not in (inspect_btn.get_attribute("class") or "").split():
+        inspect_btn.click()
+    page.frame_locator("#artifact").locator(selector).click()
+    # inject.js focuses its shadow-DOM textarea via setTimeout(..., 0).
+    page.wait_for_timeout(60)
+    page.keyboard.type(comment)
+    page.keyboard.press("Control+Enter")
+    if "active" in (inspect_btn.get_attribute("class") or "").split():
+        inspect_btn.click()
+
+
+def test_draft_editing_language_switch_and_feedback_snapshot(
+    page: Page, start_spotter: Callable[..., SpotterServer]
+) -> None:
+    spotter = start_spotter()
+    _, sid, url = spotter.open_artifact(
+        """<!doctype html><html><body>
+        <h2 id="storage">Storage</h2>
+        <p id="days">Keep for seven days.</p>
+        <h2 id="backup">Backup</h2>
+        <p id="flow">Diagram</p>
+        </body></html>"""
+    )
+    _open_review(page, url)
+
+    _add_inspect_note(page, "#days", "8")
+    _add_inspect_note(page, "#flow", "keep")
+    expect(page.locator("#draftsCount")).to_have_text("2")
+
+    # Edit first draft, switch language, verify edit survives.
+    page.locator(".card-comment").nth(0).dblclick()
+    first_editor = page.locator(".card-edit-area").nth(0)
+    first_editor.fill("18")
+    page.locator("#langBtn").click()
+    expect(first_editor).to_have_value("18")
+
+    # Open second editor and cancel with Escape; first edit stays intact.
+    page.locator(".card-comment").nth(0).dblclick()
+    second_editor = page.locator(".card-edit-area").nth(1)
+    second_editor.press("Escape")
+    expect(page.locator(".card-comment")).to_have_text(["keep"])
+    expect(page.locator(".card-edit-area")).to_have_value("18")
+
+    # Submit commits active edit alongside general message.
+    page.locator("#generalInput").fill("Ready?")
+    page.locator("#sendBtn").click()
+
+    expect(page.locator("#draftsCount")).to_have_text("0")
+    expect(page.locator("#generalInput")).to_have_value("")
+    expect(page.locator("#activityBody")).to_be_visible()
+    expect(page.locator("#activityBody")).to_contain_text("Ready?")
+    expect(page.locator("#activityBody")).to_contain_text("18")
+    expect(page.locator("#activityBody")).to_contain_text("keep")
+
+    # Toggle EN/RU and check history labels change without altering user content.
+    page.locator("#langBtn").click()
+    expect(page.locator("#activityBody")).to_contain_text("Inspect")
+    expect(page.locator("#activityBody")).to_contain_text("keep")
+    page.locator("#langBtn").click()
+    expect(page.locator("#activityBody")).to_contain_text("Инспектор")
+    expect(page.locator("#activityBody")).to_contain_text("keep")
+
+    polled = spotter.poll(sid)
+    assert polled["status"] == "feedback"
+    assert polled["general_message"] == "Ready?"
+    assert [a["comment"] for a in polled["annotations"]] == ["18", "keep"]
+
+    # Reload page: sent history persists from SQLite.
+    page.reload()
+    expect(page.locator("#approveBtn")).to_be_enabled()
+    expect(page.locator("#activityCount")).to_have_text("1")
+    expect(page.locator("#activityBody")).to_contain_text("Ready?")
+
+
+def test_choices_across_forms_and_stale_approval_conflict(
+    page: Page, start_spotter: Callable[..., SpotterServer]
+) -> None:
+    spotter = start_spotter(watch_interval=30.0)
+    html_template = """<!doctype html><html><body>
+        <h1>{title}</h1>
+        <form id="top">
+          <label><input type="radio" name="color" value="red" data-spotter-choice data-spotter-question="Top color" data-spotter-label="Red"> Red</label>
+          <label><input type="radio" name="color" value="green" data-spotter-choice data-spotter-question="Top color" data-spotter-label="Green"> Green</label>
+        </form>
+        <form id="bottom">
+          <label><input type="radio" name="color" value="blue" data-spotter-choice data-spotter-question="Bottom color" data-spotter-label="Blue"> Blue</label>
+          <label><input type="radio" name="color" value="yellow" data-spotter-choice data-spotter-question="Bottom color" data-spotter-label="Yellow"> Yellow</label>
+        </form>
+        </body></html>"""
+    artifact, sid, url = spotter.open_artifact(html_template.format(title="Pick V1"))
+    _open_review(page, url)
+
+    frame = page.frame_locator("#artifact")
+    frame.locator("#top input[value='red']").check()
+    frame.locator("#bottom input[value='blue']").check()
+    expect(page.locator("#choicesCount")).to_have_text("2")
+
+    page.locator("#generalInput").fill("Final note")
+
+    # Overwrite on disk without waiting for file watcher -> Approve gets HTTP 409.
+    artifact.write_text(html_template.format(title="Pick V2"), encoding="utf-8")
+    page.locator("#approveBtn").click()
+
+    expect(page.locator("#toast")).to_contain_text("File changed")
+    expect(page.locator("#generalInput")).to_have_value("Final note")
+    # Iframe reloads V2 and restores both selections.
+    expect(frame.locator("h1")).to_have_text("Pick V2")
+    expect(page.locator("#choicesCount")).to_have_text("2")
+    expect(page.locator("#approveBtn")).to_be_enabled()
+
+    page.locator("#approveBtn").click()
+    expect(page.locator("#toast")).to_contain_text("approved")
+
+    polled = spotter.poll(sid)
+    assert polled["status"] == "approved"
+    assert polled["general_message"] == "Final note"
+    assert {(c["form_id"], c["label"]) for c in polled["choices"]} == {
+        ("id:top", "Red"),
+        ("id:bottom", "Blue"),
+    }
+
+
+def test_history_source_jump_and_nested_details_expand(
+    page: Page, start_spotter: Callable[..., SpotterServer]
+) -> None:
+    spotter = start_spotter(watch_interval=0.1)
+    artifact, sid, url = spotter.open_artifact(
+        """<!doctype html><html><body>
+        <details id="outer"><summary>Outer</summary>
+          <details id="inner"><summary>Inner</summary>
+            <p id="secret">Keep for seven days.</p>
+          </details>
+        </details>
+        </body></html>"""
+    )
+    _open_review(page, url)
+
+    frame = page.frame_locator("#artifact")
+    frame.locator("#outer > summary").click()
+    frame.locator("#inner > summary").click()
+    expect(frame.locator("#secret")).to_be_visible()
+
+    _add_inspect_note(page, "#secret", "Check retention")
+    page.locator("#sendBtn").click()
+    expect(page.locator("#activityCount")).to_have_text("1")
+
+    # Collapse both disclosures, then jump from history entry.
+    frame.locator("#inner > summary").click()
+    frame.locator("#outer > summary").click()
+    expect(frame.locator("#outer")).not_to_have_attribute("open", "")
+
+    page.locator("#activityBody button.history-entry").click()
+    expect(frame.locator("#outer")).to_have_attribute("open", "")
+    expect(frame.locator("#inner")).to_have_attribute("open", "")
+    expect(frame.locator("#secret")).to_be_visible()
+
+    # Change target text on disk -> jump refuses to open collapsed details and warns.
+    artifact.write_text(
+        """<!doctype html><html><body>
+        <details id="outer"><summary>Outer</summary>
+          <details id="inner"><summary>Inner</summary>
+            <p id="secret">Different content</p>
+          </details>
+        </details>
+        </body></html>""",
+        encoding="utf-8",
+    )
+    expect(frame.locator("#outer")).not_to_have_attribute("open", "")
+    expect(frame.locator("#secret")).to_have_text("Different content")
+    page.locator("#activityBody button.history-entry").click()
+    expect(frame.locator("#outer")).not_to_have_attribute("open", "")
+    expect(page.locator("#toast")).to_contain_text("Could not verify")
+    assert spotter.poll(sid)["status"] == "waiting"
+
+
+def test_honest_clear_history_dialog_sse_and_draft_preservation(
+    page: Page, start_spotter: Callable[..., SpotterServer]
+) -> None:
+    spotter = start_spotter(watch_interval=0.1)
+    _, sid, url = spotter.open_artifact(
+        "<!doctype html><html><body><h1>Plan</h1></body></html>"
+    )
+    _open_review(page, url)
+
+    page.locator("#generalInput").fill("first question")
+    page.locator("#sendBtn").click()
+    expect(page.locator("#activityCount")).to_have_text("1")
+
+    page.locator("#generalInput").fill("unsent draft")
+
+    with _dialog_controller(page) as dialogs:
+        # Dismiss while 1 item is queued -> prompt mentions queued count, history stays.
+        page.locator("#clearHistory").click()
+        assert len(dialogs["messages"]) == 1
+        assert "1" in dialogs["messages"][-1]
+        expect(page.locator("#activityCount")).to_have_text("1")
+
+        # Polling delivers item and broadcasts history_delivered SSE.
+        polled = spotter.poll(sid)
+        assert polled["status"] == "feedback"
+        assert polled["general_message"] == "first question"
+
+        # Give SSE event a moment to update pendingIds, then dismiss again.
+        page.wait_for_timeout(150)
+        page.locator("#clearHistory").click()
+        assert len(dialogs["messages"]) == 2
+        assert "cancel 1" not in dialogs["messages"][-1]
+        assert "(1)" not in dialogs["messages"][-1]
+
+        # Queue a second item, accept clear -> deletes history + queue, keeps draft.
+        page.locator("#generalInput").fill("second queued")
+        page.locator("#sendBtn").click()
+        expect(page.locator("#activityCount")).to_have_text("2")
+        page.locator("#generalInput").fill("unsent draft")
+
+        dialogs["accept"] = True
+        page.locator("#clearHistory").click()
+        assert "1" in dialogs["messages"][-1]
+        expect(page.locator("#activityCount")).to_have_text("0")
+        expect(page.locator("#clearHistory")).to_be_hidden()
+        expect(page.locator("#generalInput")).to_have_value("unsent draft")
+        assert spotter.poll(sid)["status"] == "waiting"
+
+    # Live SSE agent_message and CLI history_cleared.
+    spotter.say(sid, "Agent reply")
+    expect(page.locator("#activityBody")).to_contain_text("Agent reply")
+    expect(page.locator("#activityCount")).to_have_text("1")
+
+    spotter.clear_history_api(sid)
+    expect(page.locator("#activityCount")).to_have_text("0")
+    expect(page.locator("#generalInput")).to_have_value("unsent draft")
+
+
+def test_stale_feedback_badge_and_resend_button_on_file_change(
+    page: Page, start_spotter: Callable[..., SpotterServer]
+) -> None:
+    spotter = start_spotter(watch_interval=0.1)
+    artifact, sid, url = spotter.open_artifact(
+        "<!doctype html><html><body><p id='p1'>Version 1</p></body></html>"
+    )
+    _open_review(page, url)
+
+    page.locator("#generalInput").fill("Check timeline")
+    page.locator("#sendBtn").click()
+    expect(page.locator("#activityCount")).to_have_text("1")
+
+    # Modify file on disk before agent polls -> marked stale live via SSE.
+    artifact.write_text(
+        "<!doctype html><html><body><p id='p1'>Version 2</p></body></html>",
+        encoding="utf-8",
+    )
+    expect(page.locator(".feed-item.stale")).to_have_count(1)
+    expect(page.locator(".resend-btn")).to_have_count(1)
+    assert spotter.poll(sid)["status"] == "waiting"
+
+    # Clicking resend reposts feedback against V2.
+    page.locator(".resend-btn").click()
+    expect(page.locator(".feed-item.sent:not(.stale)")).to_have_count(1)
+    polled = spotter.poll(sid)
+    assert polled["status"] == "feedback"
+    assert polled["general_message"] == "Check timeline"
+
+
+def test_stale_feedback_conflict_reloads_and_preserves_draft(
+    page: Page, start_spotter: Callable[..., SpotterServer]
+) -> None:
+    spotter = start_spotter(watch_interval=30.0)
+    artifact, sid, url = spotter.open_artifact(
+        "<!doctype html><html><body><h1>Draft V1</h1></body></html>"
+    )
+    _open_review(page, url)
+
+    page.locator("#generalInput").fill("Keep this draft")
+    artifact.write_text(
+        "<!doctype html><html><body><h1>Draft V2</h1></body></html>",
+        encoding="utf-8",
+    )
+    page.locator("#sendBtn").click()
+
+    expect(page.locator("#toast")).to_contain_text("File changed")
+    expect(page.locator("#generalInput")).to_have_value("Keep this draft")
+    expect(page.frame_locator("#artifact").locator("h1")).to_have_text("Draft V2")
+    expect(page.locator("#approveBtn")).to_be_enabled()
+    assert spotter.poll(sid)["status"] == "waiting"
+
+    page.locator("#sendBtn").click()
+    expect(page.locator("#activityCount")).to_have_text("1")
+    polled = spotter.poll(sid)
+    assert polled["status"] == "feedback"
+    assert polled["general_message"] == "Keep this draft"

@@ -24,7 +24,7 @@ import webbrowser
 from pathlib import Path
 from typing import Any
 
-from spotter import compute_code_hash, skill
+from spotter import compute_code_hash, ensure_private_home, skill
 
 
 def _spotter_home() -> Path:
@@ -133,14 +133,10 @@ def _unlink_daemon_json_locked(home: Path) -> None:
 
 
 def _ensure_daemon() -> dict[str, Any]:
+    home = ensure_private_home(_spotter_home())
     existing = _read_daemon_info()
     if existing is not None and _is_daemon_healthy(existing, timeout=0.5, check_code_hash=True):
         return existing
-
-    home = _spotter_home()
-    home.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(home, 0o700)
 
     lock_path = home / "lifecycle.lock"
     log_path = home / "daemon.log"
@@ -300,6 +296,8 @@ def _format_poll_output(data: dict[str, Any], file_path: Path) -> str:
         lines.append(
             "message: Later feedback revoked approval. Request approval again."
         )
+    elif data.get("approval_invalidated") == "daemon_restarted":
+        lines.append("message: Approval expired on restart. Request approval again.")
     general_message = (data.get("general_message") or "").strip()
     choices = data.get("choices") or []
     annotations = data.get("annotations") or []
@@ -373,6 +371,41 @@ def _cmd_poll(args: argparse.Namespace) -> int:
         print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
         print(_format_poll_output(data, file_path))
+    return 0
+
+
+def _cmd_history(args: argparse.Namespace) -> int:
+    path = Path(args.file).expanduser().resolve(strict=False)
+    info = _ensure_daemon()
+    status, data = _http_json(
+        "POST",
+        f"{_base_url(info)}/api/history",
+        token=info["token"],
+        payload={"path": str(path), "clear": args.clear},
+    )
+    if status != 200:
+        raise RuntimeError(f"history failed ({status}): {data.get('detail', data)}")
+    if args.clear:
+        cleared_pending = int(data.get("cleared_pending") or 0)
+        if cleared_pending > 0:
+            print(f"History and {cleared_pending} queued submission(s) cleared for {path}.")
+        else:
+            print(f"History cleared for {path}.")
+        return 0
+    print(f"History: {path} ({len(data['entries'])} entries)")
+    for entry in data["entries"]:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(entry["ts"]))
+        kind = entry["kind"]
+        if kind == "approved":
+            kind = "past approval, not authorization"
+        print(f"\n[{stamp}] {kind}")
+        message = entry.get("text") or entry.get("general_message")
+        if message:
+            print(message)
+        for line in _format_annotations_lines(entry.get("annotations", [])):
+            print(line)
+        for line in _format_choices_lines(entry.get("choices", [])):
+            print(line)
     return 0
 
 
@@ -480,10 +513,7 @@ def _stop_daemon_from_info(info: dict[str, Any], home: Path) -> bool:
 
 
 def _cmd_stop(_args: argparse.Namespace) -> int:
-    home = _spotter_home()
-    home.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(home, 0o700)
+    home = ensure_private_home(_spotter_home())
 
     lock_path = home / "lifecycle.lock"
     with open(lock_path, "a+", encoding="utf-8") as lock_file:
@@ -537,6 +567,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     poll_p.add_argument("--json", action="store_true", help="Output raw JSON response")
     poll_p.set_defaults(func=_cmd_poll)
+
+    history_p = subparsers.add_parser("history", help="Read a document's history without consuming feedback")
+    history_p.add_argument("file", help="Path to the HTML file")
+    history_p.add_argument("--clear", action="store_true", help="Clear this history and any queued pending feedback")
+    history_p.set_defaults(func=_cmd_history)
 
     say_p = subparsers.add_parser("say", help="Send a short status message to the review sidebar")
     say_p.add_argument("file", help="Path to the HTML file")

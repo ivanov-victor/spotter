@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -16,6 +15,19 @@ class OpenSessionRequest(BaseModel):
     """Payload to open or register an HTML artifact session."""
 
     path: str
+
+
+class HistoryRequest(BaseModel):
+    """CLI history access by path, including files that no longer exist."""
+
+    path: str
+    clear: bool = False
+
+
+class ClearHistoryRequest(BaseModel):
+    """Optional upper bound for clearing history from the browser sidebar."""
+
+    through: int | None = None
 
 
 class AnnotationItem(BaseModel):
@@ -66,6 +78,7 @@ class FeedbackRequest(BaseModel):
     """Batch of user feedback submitted from the review sidebar."""
 
     general_message: str = ""
+    revision: str | None = None
     annotations: list[AnnotationItem] = Field(default_factory=list)
 
 
@@ -100,6 +113,8 @@ class SentBatch:
     general_message: str
     annotations: list[dict]
     choices: list[dict] = field(default_factory=list)
+    revision: str | None = None
+    stale: bool = False
     ts: float = field(default_factory=time.time)
 
 
@@ -108,6 +123,8 @@ class PollEvent:
     """Queued event waiting to be delivered to `spotter poll`."""
 
     event_type: Literal["feedback", "approved", "closed"]
+    history_id: int | None = None
+    expired_approval: bool = False
     revision: str | None = None
     general_message: str = ""
     annotations: list[dict] = field(default_factory=list)
@@ -127,7 +144,8 @@ class SessionState:
     sse_queues: set[asyncio.Queue[tuple[str, dict]]] = field(default_factory=set)
     had_viewer: bool = False
     close_timer: asyncio.Task[None] | None = None
-    pending_events: list[PollEvent] = field(default_factory=list)
+    pending_close: bool = False
+    history_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     event_signal: asyncio.Event = field(default_factory=asyncio.Event)
     active_poll_id: str | None = None
     poll_cancel_events: dict[str, asyncio.Event] = field(default_factory=dict)
@@ -135,8 +153,6 @@ class SessionState:
     last_broadcast_status: str | None = None
     raw_secret: str = ""
     channel_token: str = ""
-    agent_messages: deque[AgentMessage] = field(default_factory=lambda: deque(maxlen=50))
-    sent_history: deque[SentBatch] = field(default_factory=lambda: deque(maxlen=50))
 
     def agent_status(self, now: float | None = None) -> Literal["waiting", "working", "offline"]:
         """Return current agent lifecycle badge state for the UI."""
