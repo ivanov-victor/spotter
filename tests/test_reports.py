@@ -389,7 +389,7 @@ def test_reports_picker_open_preserves_selected_project(tmp_path: Path, monkeypa
     monkeypatch.setattr(
         cli,
         "_run_reports_picker",
-        lambda _state: {"path": str(report_b), "project": str(repo_b.resolve())},
+        lambda _state: ("open", {"path": str(report_b), "project": str(repo_b.resolve())}),
     )
     monkeypatch.setattr(
         cli, "_ensure_daemon", lambda: {"host": "127.0.0.1", "port": 8077, "token": "tok"}
@@ -417,3 +417,260 @@ def test_render_reports_screen_clips_long_lines_to_terminal_width() -> None:
     assert len(lines) <= 10
     assert all(len(line) <= 39 for line in lines)
     assert any("…" in line for line in lines)
+
+
+def test_picker_resume_single_multiple_and_missing_dialogs() -> None:
+    single = {
+        "title": "Single",
+        "project": "/p/spotter",
+        "path": "/p/spotter/single.html",
+        "tool": "codex",
+        "dialogs": [{"tool": "codex", "conversation_id": "codex-1", "is_creator": True, "last_opened_at": 100.0}],
+        "exists": True,
+        "last_opened_at": 300.0,
+    }
+    multiple = {
+        "title": "Multiple",
+        "project": "/p/spotter",
+        "path": "/p/spotter/multi.html",
+        "tool": "codex",
+        "dialogs": [
+            {"tool": "codex", "conversation_id": "codex-orig", "is_creator": True, "last_opened_at": 100.0},
+            {"tool": "agy", "conversation_id": "agy-follow", "is_creator": False, "last_opened_at": 200.0},
+        ],
+        "exists": True,
+        "last_opened_at": 200.0,
+    }
+    missing = {
+        "title": "No Dialog",
+        "project": "/p/spotter",
+        "path": "/p/spotter/none.html",
+        "tool": None,
+        "dialogs": [],
+        "exists": True,
+        "last_opened_at": 100.0,
+    }
+
+    state = cli._ReportsPickerState([single, multiple, missing], current_project="/p/spotter")
+    assert "Codex (+1)" in cli._format_report_row(multiple)
+
+    # Search mode treats r/n as text, not shortcuts.
+    state.handle_key("/")
+    state.handle_key("r")
+    state.handle_key("n")
+    assert state.mode == "list"
+    assert state.query == "rn"
+    state.handle_key("ESC")
+    assert state.query == ""
+
+    # Single linked dialog resumes immediately.
+    action, payload = state.handle_key("r")
+    assert action == "resume"
+    assert payload["dialog"]["conversation_id"] == "codex-1"
+
+    # Multiple dialogs enter choose_dialog mode.
+    state.handle_key("DOWN")
+    action, _ = state.handle_key("R")
+    assert action == "continue"
+    assert state.mode == "choose_dialog"
+    screen = cli._render_reports_screen(state)
+    assert "Codex [creator]" in screen
+    assert "agy" in screen
+    state.handle_key("DOWN")
+    action, payload = state.handle_key("ENTER")
+    assert action == "resume"
+    assert payload["dialog"]["conversation_id"] == "agy-follow"
+
+    # ESC returns to list; n switches to choose_tool.
+    state.handle_key("ESC")
+    assert state.mode == "list"
+    state.handle_key("r")
+    state.handle_key("n")
+    assert state.mode == "choose_tool"
+    state.handle_key("ESC")
+    assert state.mode == "list"
+
+    # Zero dialogs falls back to choose_tool with notice; '2' picks agy.
+    state.handle_key("DOWN")
+    action, _ = state.handle_key("r")
+    assert action == "continue"
+    assert state.mode == "choose_tool"
+    assert "No linked dialog" in cli._render_reports_screen(state)
+    action, payload = state.handle_key("2")
+    assert action == "new_dialog"
+    assert payload["tool"] == "agy"
+
+
+def test_build_resume_and_new_dialog_commands(tmp_path: Path) -> None:
+    import pytest
+
+    assert cli._build_resume_command("codex", "codex-1") == ["codex", "resume", "codex-1"]
+    assert cli._build_resume_command("agy", "agy-1") == ["agy", "--conversation", "agy-1"]
+
+    for bad_tool, bad_id in (
+        ("other", "abc"),
+        ("codex", "   "),
+        ("codex", "--exec"),
+        ("agy", "abc\x00def"),
+        ("agy", "abc\ndef"),
+    ):
+        with pytest.raises(ValueError):
+            cli._build_resume_command(bad_tool, bad_id)
+
+    report = tmp_path / "plan.html"
+    assert cli._build_new_dialog_command("codex", report) == [
+        "codex",
+        f"Work on this Spotter HTML report: {report}",
+    ]
+    assert cli._build_new_dialog_command("agy", report) == [
+        "agy",
+        "--prompt-interactive",
+        f"Work on this Spotter HTML report: {report}",
+    ]
+
+
+def test_new_agy_dialog_from_codex_report_preserves_codex_resume(tmp_path: Path, monkeypatch) -> None:
+    home = tmp_path / "spotter_home"
+    monkeypatch.setenv("SPOTTER_HOME", str(home))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    report = cli._default_report_path("roadmap", project_root=repo, home=home)
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text("<title>Roadmap</title>", encoding="utf-8")
+
+    # Seed report created in Codex with secret discussion history.
+    with server() as client:
+        opened = client.post(
+            "/api/sessions/open",
+            json={
+                "path": str(report),
+                "project": str(repo.resolve()),
+                "tool": "codex",
+                "conversation_id": "codex-orig-1",
+            },
+        ).raise_for_status().json()
+        client.post(
+            f"/api/sessions/{opened['session_id']}/feedback",
+            json={"general_message": "secret old chat"},
+        ).raise_for_status()
+
+        monkeypatch.setenv("CODEX_THREAD_ID", "codex-orig-1")
+        monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "stale-agy")
+        monkeypatch.chdir(repo)
+        launched: list[dict] = []
+
+        class _Proc:
+            returncode = 0
+
+        def fake_run(cmd, *, cwd=None, env=None, check=False):
+            launched.append({"cmd": cmd, "cwd": cwd, "env": env})
+            return _Proc()
+
+        monkeypatch.setattr(cli.subprocess, "run", fake_run)
+        monkeypatch.setattr(cli, "_open_and_show", lambda *_args, **_kwargs: 0)
+        monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+        monkeypatch.setattr(cli.sys.stdout, "isatty", lambda: True)
+        monkeypatch.setattr(
+            cli,
+            "_run_reports_picker",
+            lambda _state: (
+                "new_dialog",
+                {"report": {"path": str(report), "project": str(repo.resolve())}, "tool": "agy"},
+            ),
+        )
+
+        assert cli.main(["reports"]) == 0
+        assert len(launched) == 1
+        cmd = launched[0]["cmd"]
+        assert cmd[:2] == ["agy", "--prompt-interactive"]
+        assert str(report) in cmd[2]
+        assert "secret old chat" not in cmd[2]
+        assert "codex-orig-1" not in cmd[2]
+        assert launched[0]["cwd"] == str(repo.resolve())
+        assert "CODEX_THREAD_ID" not in launched[0]["env"]
+        assert "ANTIGRAVITY_CONVERSATION_ID" not in launched[0]["env"]
+
+        # When the new agy session opens the report, it joins existing links without replacing Codex creator.
+        client.post(
+            "/api/sessions/open",
+            json={
+                "path": str(report),
+                "project": str(repo.resolve()),
+                "tool": "agy",
+                "conversation_id": "agy-new-2",
+            },
+        ).raise_for_status()
+
+        entries = client.get("/api/reports").raise_for_status().json()["reports"]
+        assert len(entries) == 1
+        dialogs = entries[0]["dialogs"]
+        assert [(d["tool"], d["conversation_id"], d["is_creator"]) for d in dialogs] == [
+            ("codex", "codex-orig-1", True),
+            ("agy", "agy-new-2", False),
+        ]
+
+        # Picker R still offers the original Codex conversation first.
+        picker_state = cli._ReportsPickerState(entries, current_project=str(repo.resolve()))
+        picker_state.handle_key("R")
+        assert picker_state.mode == "choose_dialog"
+        action, payload = picker_state.handle_key("ENTER")
+        assert action == "resume"
+        assert payload["dialog"]["conversation_id"] == "codex-orig-1"
+
+
+def test_resume_failure_keeps_report_open_and_offers_new_dialog(tmp_path: Path, monkeypatch, capsys) -> None:
+    report = tmp_path / "plan.html"
+    report.write_text("<title>Plan</title>", encoding="utf-8")
+    opened: list[Path] = []
+    calls: list[list[str]] = []
+
+    monkeypatch.setattr(cli, "_open_and_show", lambda path, **_kwargs: opened.append(path) or 0)
+
+    def fake_launch(cmd, *, cwd):
+        calls.append(cmd)
+        return 1 if cmd[:2] == ["codex", "resume"] else 0
+
+    monkeypatch.setattr(cli, "_launch_agent_cli", fake_launch)
+    monkeypatch.setattr(cli, "_prompt_fallback_new_dialog", lambda: "agy")
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+
+    payload = {
+        "report": {"path": str(report), "project": str(tmp_path)},
+        "dialog": {"tool": "codex", "conversation_id": "deleted-id", "project": str(tmp_path)},
+    }
+    assert cli._handle_report_action("resume", payload) == 0
+    assert opened == [report]
+    assert calls[0] == ["codex", "resume", "deleted-id"]
+    assert calls[1] == ["agy", "--prompt-interactive", f"Work on this Spotter HTML report: {report}"]
+    assert "remains open in the browser" in capsys.readouterr().err
+
+    # Cancelling fallback exits cleanly and leaves the report open.
+    monkeypatch.setattr(cli, "_prompt_fallback_new_dialog", lambda: None)
+    assert cli._handle_report_action("resume", payload) == 0
+
+
+def test_list_reports_handles_permission_error_on_is_file(tmp_path: Path, monkeypatch) -> None:
+    from spotter.models import SessionState
+
+    history = History(tmp_path / "state")
+    secret = tmp_path / "secret.html"
+    secret.write_text("<title>Secret</title>", encoding="utf-8")
+    history.register_report(
+        SessionState(session_id=cli._compute_session_id(secret), file_path=secret),
+        title="Secret",
+        project="/p/spotter",
+        now=100.0,
+    )
+
+    real_is_file = Path.is_file
+
+    def guarded(self: Path) -> bool:
+        if self == secret:
+            raise PermissionError("denied")
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", guarded)
+    items = history.list_reports(limit=None)
+    assert len(items) == 1
+    assert items[0]["exists"] is False
