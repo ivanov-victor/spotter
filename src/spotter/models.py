@@ -101,6 +101,14 @@ class SayRequest(BaseModel):
     message: str
 
 
+class ReplyRequest(BaseModel):
+    """Reply targeting a specific feedback item ID (e.g. B1.1)."""
+
+    item_id: str
+    message: str
+    status: Literal["answered", "needs_clarification"] = "answered"
+
+
 @dataclass(slots=True)
 class AgentMessage:
     """Status message emitted by the agent via `spotter say`."""
@@ -120,6 +128,8 @@ class SentBatch:
     revision: str | None = None
     stale: bool = False
     ts: float = field(default_factory=time.time)
+    batch_id: str | None = None
+    items: list[dict] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -134,6 +144,8 @@ class PollEvent:
     annotations: list[dict] = field(default_factory=list)
     choices: list[dict] = field(default_factory=list)
     ts: float = field(default_factory=time.time)
+    batch_id: str | None = None
+    items: list[dict] = field(default_factory=list)
 
 
 @dataclass

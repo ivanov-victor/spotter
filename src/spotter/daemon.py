@@ -43,6 +43,7 @@ from spotter.models import (
     HistoryRequest,
     OpenSessionRequest,
     PollEvent,
+    ReplyRequest,
     SayRequest,
     SentBatch,
     SessionSettingsRequest,
@@ -949,6 +950,17 @@ def create_app(
 
         if actions:
             last = actions[-1]
+            batches = [
+                {
+                    "batch_id": ev.batch_id,
+                    "kind": ev.event_type,
+                    "ts": ev.ts,
+                    "general_message": ev.general_message,
+                    "items": ev.items,
+                }
+                for ev in actions
+            ]
+            flat_items = [item for batch in batches for item in batch["items"]]
             result: dict[str, Any] = {
                 "status": "feedback",
                 "file": str(session.file_path),
@@ -958,7 +970,11 @@ def create_app(
                     if ev.general_message.strip()
                 ),
                 "annotations": [ann for ev in actions for ann in ev.annotations],
+                "batches": batches,
+                "items": flat_items,
             }
+            if batches[-1]["batch_id"]:
+                result["batch_id"] = batches[-1]["batch_id"]
             if last.event_type == "approved":
                 if current_revision and last.revision == current_revision:
                     # A correction or a version change starts a fresh set of decisions.
@@ -1288,6 +1304,7 @@ def create_app(
                 await _expire_stale_locked(session, current_revision)
             records = await run_history(History.entries, session)
             pending_ids = await run_history(History.pending_ids, session)
+            item_replies = await run_history(History.replies, session)
         bootstrap = {
             "sessionId": session.session_id,
             "rawBasePath": f"/raw-s/{session.session_id}/{session.raw_secret}/",
@@ -1301,6 +1318,7 @@ def create_app(
             "agentMessages": [r for r in records if r["kind"] == "agent"],
             "sentHistory": [r for r in records if r["kind"] != "agent"],
             "pendingIds": pending_ids,
+            "itemReplies": item_replies,
         }
         bootstrap_json = json.dumps(bootstrap, ensure_ascii=False).replace("<", "\\u003c")
         rendered = shell_html.replace("__SPOTTER_BOOTSTRAP_DATA__", bootstrap_json, 1)
@@ -1569,7 +1587,14 @@ def create_app(
     ) -> dict[str, Any]:
         if not clear:
             entries = await run_history(History.entries, session)
-            return {"file": str(session.file_path), "entries": entries}
+            pending_ids = await run_history(History.pending_ids, session)
+            replies = await run_history(History.replies, session)
+            return {
+                "file": str(session.file_path),
+                "entries": entries,
+                "pending_ids": pending_ids,
+                "replies": replies,
+            }
         async with session.history_lock:
             cleared_through, cleared_pending = await run_history(
                 History.clear, session, through=through
@@ -1748,6 +1773,32 @@ def create_app(
             record = await run_history(History.append, session, msg)
         _broadcast(session, "agent_message", record)
         return {"ok": True}
+
+    @app.post("/api/sessions/{session_id}/reply", dependencies=[Depends(verify_api_auth)])
+    async def reply_to_item(session_id: str, req: ReplyRequest) -> dict[str, Any]:
+        session = get_session_or_404(session_id)
+        item_id = req.item_id.strip()
+        text = req.message.strip()
+        if not item_id:
+            raise HTTPException(status_code=400, detail="Item ID cannot be empty")
+        if not text:
+            raise HTTPException(status_code=400, detail="Message cannot be empty")
+        async with session.history_lock:
+            try:
+                reply = await run_history(
+                    History.add_reply,
+                    session,
+                    item_id=item_id,
+                    message=text,
+                    status=req.status,
+                )
+            except LookupError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if not reply["duplicate"]:
+            _broadcast(session, "item_reply", reply)
+        return {"ok": True, "reply": reply}
 
     @app.post("/api/shutdown", dependencies=[Depends(verify_api_auth)])
     async def shutdown() -> dict[str, Any]:

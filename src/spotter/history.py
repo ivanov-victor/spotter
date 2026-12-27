@@ -23,6 +23,10 @@ def _path_is_file(path_str: str) -> bool:
         return False
 
 
+def _normalize_item_id(raw: str) -> str:
+    return raw.strip().lstrip("#").upper()
+
+
 class History:
     def __init__(self, home: Path):
         ensure_private_home(home)
@@ -87,6 +91,25 @@ class History:
                     ON reports(last_opened_at DESC, id DESC);
                 CREATE INDEX IF NOT EXISTS reports_project
                     ON reports(project, last_opened_at DESC, id DESC);
+                CREATE TABLE IF NOT EXISTS batch_counters (
+                    path TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    next_batch INTEGER NOT NULL DEFAULT 1,
+                    PRIMARY KEY(path, session_id)
+                );
+                CREATE TABLE IF NOT EXISTS item_replies (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    history_id INTEGER NOT NULL,
+                    batch_id TEXT NOT NULL,
+                    item_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    ts REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS item_replies_document
+                    ON item_replies(path, session_id, item_id, id);
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(history)")}
             if "daemon_id" not in columns:
@@ -108,19 +131,92 @@ class History:
     ) -> dict:
         record = asdict(item)
         pending = isinstance(item, SentBatch)
+        key = (str(session.file_path), session.session_id)
         if not pending:
             record["kind"] = "agent"
+            with self.connect() as db:
+                cursor = db.execute(
+                    "INSERT INTO history(path, session_id, payload, pending, daemon_id) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (*key, json.dumps(record, ensure_ascii=False), 0, ""),
+                )
+                record["id"] = cursor.lastrowid
+            return record
+
         with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT next_batch FROM batch_counters WHERE path=? AND session_id=?",
+                key,
+            ).fetchone()
+            if row is not None:
+                batch_num = int(row[0])
+            else:
+                existing_rows = db.execute(
+                    "SELECT payload FROM history WHERE path=? AND session_id=?",
+                    key,
+                ).fetchall()
+                non_agent = 0
+                max_existing = 0
+                for (raw_payload,) in existing_rows:
+                    existing = json.loads(raw_payload)
+                    if existing.get("kind") == "agent":
+                        continue
+                    non_agent += 1
+                    existing_bid = str(existing.get("batch_id") or "")
+                    if existing_bid.startswith("B") and existing_bid[1:].isdigit():
+                        max_existing = max(max_existing, int(existing_bid[1:]))
+                batch_num = max(non_agent, max_existing) + 1
+            db.execute(
+                "INSERT INTO batch_counters(path, session_id, next_batch) VALUES (?, ?, ?) "
+                "ON CONFLICT(path, session_id) DO UPDATE SET next_batch=excluded.next_batch",
+                (*key, batch_num + 1),
+            )
+
+            batch_id = f"B{batch_num}"
+            items: list[dict] = []
+            item_idx = 1
+            general_text = (record.get("general_message") or "").strip()
+            if general_text:
+                items.append(
+                    {
+                        "item_id": f"{batch_id}.{item_idx}",
+                        "batch_id": batch_id,
+                        "kind": "general",
+                        "comment": general_text,
+                    }
+                )
+                item_idx += 1
+
+            enriched_annotations: list[dict] = []
+            for ann in record.get("annotations") or []:
+                item_id = f"{batch_id}.{item_idx}"
+                item_idx += 1
+                ann_copy = dict(ann)
+                ann_copy["item_id"] = item_id
+                ann_copy["batch_id"] = batch_id
+                enriched_annotations.append(ann_copy)
+                items.append(
+                    {
+                        "item_id": item_id,
+                        "batch_id": batch_id,
+                        "kind": ann_copy.get("kind", "element"),
+                        "comment": ann_copy.get("comment", ""),
+                        "quote": ann_copy.get("quote", ""),
+                        "heading": ann_copy.get("heading", ""),
+                        "selector": ann_copy.get("selector", ""),
+                        "html_snippet": ann_copy.get("html_snippet", ""),
+                    }
+                )
+
+            record["batch_id"] = batch_id
+            record["items"] = items
+            record["annotations"] = enriched_annotations
+
             cursor = db.execute(
                 "INSERT INTO history(path, session_id, payload, pending, daemon_id) "
                 "VALUES (?, ?, ?, ?, ?)",
-                (
-                    str(session.file_path),
-                    session.session_id,
-                    json.dumps(record, ensure_ascii=False),
-                    int(pending),
-                    daemon_id if pending else "",
-                ),
+                (*key, json.dumps(record, ensure_ascii=False), 1, daemon_id),
             )
             record["id"] = cursor.lastrowid
         return record
@@ -165,6 +261,8 @@ class History:
                             annotations=entry.get("annotations", []),
                             choices=entry.get("choices", []),
                             ts=entry.get("ts", 0.0),
+                            batch_id=entry.get("batch_id"),
+                            items=entry.get("items", []),
                         )
                     )
                 elif entry["kind"] == "approved":
@@ -179,6 +277,8 @@ class History:
                             annotations=entry.get("annotations", []),
                             choices=[],
                             ts=entry.get("ts", 0.0),
+                            batch_id=entry.get("batch_id"),
+                            items=entry.get("items", []),
                         )
                     )
                 else:
@@ -192,6 +292,8 @@ class History:
                             annotations=entry.get("annotations", []),
                             choices=[],
                             ts=entry.get("ts", 0.0),
+                            batch_id=entry.get("batch_id"),
+                            items=entry.get("items", []),
                         )
                     )
         return events
@@ -228,6 +330,113 @@ class History:
                     expired_ids.append(row_id)
         return expired_ids
 
+    def replies(self, session: SessionState) -> dict[str, list[dict]]:
+        grouped: dict[str, list[dict]] = {}
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT id, history_id, batch_id, item_id, status, message, ts "
+                "FROM item_replies WHERE path=? AND session_id=? ORDER BY id",
+                (str(session.file_path), session.session_id),
+            )
+            for row_id, history_id, batch_id, item_id, status, message, ts in rows:
+                grouped.setdefault(item_id, []).append(
+                    {
+                        "id": row_id,
+                        "history_id": history_id,
+                        "batch_id": batch_id,
+                        "item_id": item_id,
+                        "status": status,
+                        "message": message,
+                        "ts": ts,
+                    }
+                )
+        return grouped
+
+    def add_reply(
+        self,
+        session: SessionState,
+        *,
+        item_id: str,
+        message: str,
+        status: str = "answered",
+        now: float | None = None,
+    ) -> dict:
+        target_id = _normalize_item_id(item_id)
+        clean_message = message.strip()
+        if not target_id:
+            raise LookupError(f"Unknown item ID: {item_id}")
+        if not clean_message:
+            raise ValueError("Reply message cannot be empty")
+        if status not in ("answered", "needs_clarification"):
+            raise ValueError(f"Unsupported reply status: {status}")
+
+        ts = time.time() if now is None else now
+        key = (str(session.file_path), session.session_id)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                "SELECT id, payload FROM history "
+                "WHERE path=? AND session_id=? AND visible=1 ORDER BY id",
+                key,
+            ).fetchall()
+            matched_history_id: int | None = None
+            matched_batch_id: str = ""
+            matched_stale = False
+            for row_id, raw_payload in rows:
+                entry = json.loads(raw_payload)
+                if entry.get("kind") == "agent":
+                    continue
+                for entry_item in entry.get("items") or []:
+                    if _normalize_item_id(str(entry_item.get("item_id") or "")) == target_id:
+                        matched_history_id = row_id
+                        matched_batch_id = str(
+                            entry_item.get("batch_id") or entry.get("batch_id") or ""
+                        )
+                        matched_stale = bool(entry.get("stale"))
+                        break
+                if matched_history_id is not None:
+                    break
+
+            if matched_history_id is None:
+                raise LookupError(f"Unknown item ID: {item_id}")
+            if matched_stale:
+                raise ValueError(f"Item {target_id} belongs to a stale batch")
+
+            prev = db.execute(
+                "SELECT id, history_id, batch_id, item_id, status, message, ts "
+                "FROM item_replies WHERE path=? AND session_id=? AND item_id=? "
+                "ORDER BY id DESC LIMIT 1",
+                (*key, target_id),
+            ).fetchone()
+            if prev is not None and prev[4] == status and prev[5] == clean_message:
+                return {
+                    "id": prev[0],
+                    "history_id": prev[1],
+                    "batch_id": prev[2],
+                    "item_id": prev[3],
+                    "status": prev[4],
+                    "message": prev[5],
+                    "ts": prev[6],
+                    "duplicate": True,
+                }
+
+            cursor = db.execute(
+                "INSERT INTO item_replies("
+                "path, session_id, history_id, batch_id, item_id, status, message, ts"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (*key, matched_history_id, matched_batch_id, target_id, status, clean_message, ts),
+            )
+            return {
+                "id": cursor.lastrowid,
+                "history_id": matched_history_id,
+                "batch_id": matched_batch_id,
+                "item_id": target_id,
+                "status": status,
+                "message": clean_message,
+                "ts": ts,
+                "duplicate": False,
+            }
+
     def delivered(self, events: list[PollEvent]) -> None:
         ids = [(event.history_id,) for event in events if event.history_id is not None]
         if not ids:
@@ -250,6 +459,7 @@ class History:
                     key,
                 ).fetchone()[0]
                 db.execute("DELETE FROM history WHERE path=? AND session_id=?", key)
+                db.execute("DELETE FROM item_replies WHERE path=? AND session_id=?", key)
                 return last, cleared_pending
 
             limit = max(0, int(through))
@@ -260,6 +470,10 @@ class History:
             ).fetchone()[0]
             db.execute(
                 "DELETE FROM history WHERE path=? AND session_id=? AND id<=?",
+                (*key, limit),
+            )
+            db.execute(
+                "DELETE FROM item_replies WHERE path=? AND session_id=? AND history_id<=?",
                 (*key, limit),
             )
             return limit, cleared_pending

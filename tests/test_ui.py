@@ -69,6 +69,23 @@ class SpotterServer:
         )
         resp.raise_for_status()
 
+    def reply(
+        self,
+        session_id: str,
+        item_id: str,
+        message: str,
+        *,
+        status: str = "answered",
+    ) -> dict:
+        resp = httpx.post(
+            f"{self.base_url}/api/sessions/{session_id}/reply",
+            headers=self._headers(),
+            json={"item_id": item_id, "message": message, "status": status},
+            timeout=5.0,
+        )
+        resp.raise_for_status()
+        return resp.json()["reply"]
+
     def clear_history_api(self, session_id: str) -> dict:
         resp = httpx.post(
             f"{self.base_url}/api/history",
@@ -456,3 +473,86 @@ def test_stale_feedback_conflict_reloads_and_preserves_draft(
     polled = spotter.poll(sid)
     assert polled["status"] == "feedback"
     assert polled["general_message"] == "Keep this draft"
+
+
+def test_item_ids_statuses_replies_and_unanswered_filter(
+    page: Page, start_spotter: Callable[..., SpotterServer]
+) -> None:
+    spotter = start_spotter(watch_interval=0.1)
+    artifact, sid, url = spotter.open_artifact(
+        "<!doctype html><html><body><p id='p1'>Release date: May 1</p></body></html>"
+    )
+    _open_review(page, url)
+
+    # Batch B1: general + inspect note (B1.1, B1.2).
+    _add_inspect_note(page, "#p1", "Why May?")
+    page.locator("#generalInput").fill("Check risks")
+    page.locator("#sendBtn").click()
+    expect(page.locator(".history-item-wrap")).to_have_count(2)
+
+    # Batch B2: general only (B2.1).
+    page.locator("#generalInput").fill("Add summary")
+    page.locator("#sendBtn").click()
+    expect(page.locator(".history-item-wrap")).to_have_count(3)
+
+    # Before poll: all items show Queued.
+    for item_id in ("B1.1", "B1.2", "B2.1"):
+        expect(page.locator(f'.history-item-wrap[data-item-id="{item_id}"]')).to_have_attribute(
+            "data-status", "queued"
+        )
+
+    polled = spotter.poll(sid)
+    assert polled["status"] == "feedback"
+    assert [b["batch_id"] for b in polled["batches"]] == ["B1", "B2"]
+
+    # After poll: SSE flips items to Received.
+    for item_id in ("B1.1", "B1.2", "B2.1"):
+        expect(page.locator(f'.history-item-wrap[data-item-id="{item_id}"]')).to_have_attribute(
+            "data-status", "received"
+        )
+
+    # Reply out of order, skip B1.1, emit status message, save HTML.
+    spotter.reply(sid, "B2.1", "Summary added")
+    spotter.reply(sid, "B1.2", "Should we include April?", status="needs_clarification")
+    spotter.say(sid, "Updating HTML...")
+    artifact.write_text(
+        "<!doctype html><html><body><p id='p1'>Release date: May 1 (updated)</p></body></html>",
+        encoding="utf-8",
+    )
+
+    expect(page.locator('.history-item-wrap[data-item-id="B2.1"]')).to_have_attribute(
+        "data-status", "answered"
+    )
+    expect(page.locator('.history-item-wrap[data-item-id="B2.1"]')).to_contain_text("Summary added")
+    expect(page.locator('.history-item-wrap[data-item-id="B1.2"]')).to_have_attribute(
+        "data-status", "needs_clarification"
+    )
+    expect(page.locator('.history-item-wrap[data-item-id="B1.2"]')).to_contain_text(
+        "Should we include April?"
+    )
+    expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_have_attribute(
+        "data-status", "received"
+    )
+
+    # Filter Unanswered hides B2.1 and status bubble, keeping B1.1 and B1.2.
+    expect(page.frame_locator("#artifact").locator("#p1")).to_contain_text("(updated)")
+    expect(page.locator("#filterUnansweredBtn")).to_contain_text("2")
+    page.locator("#filterUnansweredBtn").click()
+    expect(page.locator(".history-item-wrap")).to_have_count(2)
+    expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_be_visible()
+    expect(page.locator('.history-item-wrap[data-item-id="B1.2"]')).to_be_visible()
+    expect(page.locator('.history-item-wrap[data-item-id="B2.1"]')).to_have_count(0)
+    expect(page.locator(".feed-item.agent")).to_have_count(0)
+
+    # Reload persists statuses and replies from SQLite.
+    page.reload()
+    expect(page.locator("#approveBtn")).to_be_enabled()
+    expect(page.locator('.history-item-wrap[data-item-id="B2.1"]')).to_have_attribute(
+        "data-status", "answered"
+    )
+    expect(page.locator('.history-item-wrap[data-item-id="B1.2"]')).to_have_attribute(
+        "data-status", "needs_clarification"
+    )
+    expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_have_attribute(
+        "data-status", "received"
+    )

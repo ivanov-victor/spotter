@@ -43,7 +43,8 @@ When auto-update is enabled, the next `spotter open` after a package upgrade syn
 
 - `spotter open <file.html> [--no-browser] [--force-open]` — ensures the background daemon is running, registers the file session, opens the review shell, and returns immediately.
 - `spotter poll <file.html> [--timeout 75] [--json]` — long-polls for user feedback (`status: waiting | feedback | approved | closed | superseded`). Always exits `0` on normal statuses; pass `--timeout 0` to wait indefinitely.
-- `spotter say <file.html> "<message>"` — posts a short agent status update into the browser sidebar.
+- `spotter say <file.html> "<message>"` — posts a short agent status update into the browser sidebar (does not close open questions).
+- `spotter reply <file.html> --to <item_id> "<message>" [--clarify]` — attaches a reply directly to a feedback item (e.g. `B1.1`), marking it **Answered** or **Needs clarification**.
 - `spotter history <file.html>` — shows the discussion in chronological order without consuming queued feedback. Use the original path to read or clear history after moving or deleting the HTML file.
 - `spotter history <file.html> --clear` — immediately clears the discussion and any queued pending feedback for that path. The **Clear** button in the history panel asks for confirmation (showing the queued count if any).
 - `spotter reports [--all] [-q <text>] [--json]` — lists and searches saved reports (current project by default, interactive picker in TTY, works offline). Press `Enter` to open, `r` to resume a linked Codex/agy dialog (choosing if several are linked, or starting a new one if missing/unavailable), or `n` to start a new Codex/agy dialog with only the report path.
@@ -53,6 +54,7 @@ When auto-update is enabled, the next `spotter open` after a package upgrade syn
 ## Review history
 
 - Sent feedback, approvals, and agent messages are stored locally in `~/.spotter/history.db` (or `$SPOTTER_HOME/history.db`), keyed by resolved file path. Drafts and tokens are never stored.
+- Each submitted batch gets a persistent ID (`B1`, `B2`, ...) and each question/annotation gets an item ID (`B1.1`, `B1.2`, ...) with live statuses (**Queued**, **Received**, **Needs clarification**, **Answered**, **Stale**) and an **Unanswered** filter in the sidebar. Replies sent via `spotter reply --to ID` attach directly to their item; `spotter say` and file saves leave unanswered questions open.
 - Each queued submission is bound to the file's SHA-256 hash: if the HTML changes or is replaced before `poll`, the old submission is never delivered automatically and is marked stale in the sidebar with a **Send again** button. Uncollected approvals expire on daemon restart and downgrade to feedback without choices.
 - Clearing history (`spotter history <file.html> --clear` or the sidebar **Clear** button) removes both visible history and queued pending items for that path while keeping the HTML file and open drafts.
 - Opening a report from Codex (`CODEX_THREAD_ID`) or Antigravity (`ANTIGRAVITY_ROOT_CONVERSATION_ID` / `ANTIGRAVITY_CONVERSATION_ID`) records the project, tool, and conversation link in `history.db` without duplicating entries or overwriting on plain terminal opens (and links survive history clearing). From `spotter reports`, pressing `r` resumes a linked dialog (`codex resume <id>` or `agy --conversation <id>`) and `n` starts a fresh dialog referencing only the report path.

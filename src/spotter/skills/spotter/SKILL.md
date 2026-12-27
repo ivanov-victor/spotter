@@ -26,11 +26,12 @@ description: >-
 4. Handle the `status` returned by `spotter poll`:
    - If feedback reports a revoked approval or changed artifact, preserve the comments and request fresh approval. Use only choices from a valid `approved` result.
    - `status: waiting` — the user is still reading. Call `spotter poll <path/to/file.html>` again.
-   - `status: feedback` — inspect the `General message` and every annotation (`Section`, `Quote`/`Text`, `Selector`, `HTML`, `Comment`), update the same `.html` file on disk (the browser reloads automatically while preserving scroll), optionally send a concise summary:
+   - `status: feedback` — inspect the `batch` / `batches` IDs (`B1`, `B2`), `General message`, and every item (`[B1.1]`, `[B1.2]`, ... with `Section`, `Quote`/`Text`, `Selector`, `HTML`, `Comment`), update the same `.html` file on disk (the browser reloads automatically while preserving scroll), and reply to each item directly:
      ```bash
-     spotter say <path/to/file.html> "Short summary of what changed"
+     spotter reply <path/to/file.html> --to B1.1 "Answer to this item"
+     spotter reply <path/to/file.html> --to B1.2 "Question?" --clarify
      ```
-     and call `spotter poll <path/to/file.html>` again.
+     Use `spotter say <path/to/file.html> "Short status update"` only for progress messages — `say` and saving HTML do **not** close unanswered questions. Then call `spotter poll <path/to/file.html>` again.
    - `status: approved` — the user clicked **Approve**. Apply any final `Selected choices`, message, and annotations included, then finish the review loop (do not poll again unless asked).
    - `status: closed` — the user closed the review tab. Stop polling unless asked to reopen.
    - `status: superseded` — a newer `spotter poll` replaced this one; exit cleanly.

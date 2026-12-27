@@ -830,7 +830,8 @@ def _format_annotations_lines(annotations: list[dict[str, Any]]) -> list[str]:
         html_snippet = (ann.get("html_snippet") or "").strip()
         comment = (ann.get("comment") or "").strip()
 
-        header = f"{idx}. [{kind}]"
+        item_id = (ann.get("item_id") or "").strip()
+        header = f"{idx}. [{item_id}] [{kind}]" if item_id else f"{idx}. [{kind}]"
         if heading:
             header += f' Section: "{heading}"'
         lines.append(header)
@@ -888,6 +889,15 @@ def _format_poll_output(data: dict[str, Any], file_path: Path) -> str:
         )
 
     lines = [f"status: {status}", f"file: {abs_file}"]
+    batch_ids = [
+        str(b.get("batch_id"))
+        for b in (data.get("batches") or [])
+        if b.get("batch_id")
+    ]
+    if len(batch_ids) == 1:
+        lines.append(f"batch: {batch_ids[0]}")
+    elif len(batch_ids) > 1:
+        lines.append(f"batches: {', '.join(batch_ids)}")
     if data.get("approval_invalidated") == "artifact_changed":
         lines.append(
             "message: Artifact changed since approval. Request approval of the current version."
@@ -899,10 +909,22 @@ def _format_poll_output(data: dict[str, Any], file_path: Path) -> str:
     elif data.get("approval_invalidated") == "daemon_restarted":
         lines.append("message: Approval expired on restart. Request approval again.")
     general_message = (data.get("general_message") or "").strip()
+    general_items = [
+        item
+        for item in (data.get("items") or [])
+        if item.get("kind") == "general" and (item.get("comment") or "").strip()
+    ]
     choices = data.get("choices") or []
     annotations = data.get("annotations") or []
 
-    if general_message:
+    if general_items:
+        lines.extend(["", "General message:"])
+        for item in general_items:
+            item_id = (item.get("item_id") or "").strip()
+            comment = (item.get("comment") or "").strip()
+            prefix = f"[{item_id}] " if item_id else ""
+            lines.append(f"{prefix}{comment}")
+    elif general_message:
         lines.extend(["", "General message:", general_message])
     if choices:
         lines.append("")
@@ -1157,13 +1179,45 @@ def _cmd_history(args: argparse.Namespace) -> int:
         else:
             print(f"History cleared for {path}.")
         return 0
+    pending_ids = set(data.get("pending_ids") or [])
+    replies_by_item = data.get("replies") or {}
     print(f"History: {path} ({len(data['entries'])} entries)")
     for entry in data["entries"]:
         stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(entry["ts"]))
         kind = entry["kind"]
         if kind == "approved":
             kind = "past approval, not authorization"
-        print(f"\n[{stamp}] {kind}")
+        batch_id = (entry.get("batch_id") or "").strip()
+        batch_tag = f" [{batch_id}]" if batch_id else ""
+        print(f"\n[{stamp}]{batch_tag} {kind}")
+        entry_items = entry.get("items") or []
+        if entry_items:
+            for item in entry_items:
+                item_id = str(item.get("item_id") or "")
+                item_replies = replies_by_item.get(item_id) or []
+                if entry.get("stale"):
+                    item_status = "stale"
+                elif item_replies:
+                    item_status = str(item_replies[-1].get("status") or "answered")
+                elif entry.get("id") in pending_ids:
+                    item_status = "queued"
+                else:
+                    item_status = "received"
+                item_kind = item.get("kind", "general")
+                heading = (item.get("heading") or "").strip()
+                quote = (item.get("quote") or "").strip()
+                label = f"[{item_id}] [{item_status}] [{item_kind}]"
+                if heading:
+                    label += f' Section: "{heading}"'
+                print(label)
+                if quote:
+                    print(f'Quote: "{quote}"')
+                print(item.get("comment", ""))
+                for rep in item_replies:
+                    print(f"-> [{rep.get('status', 'answered')}] {rep.get('message', '')}")
+            for line in _format_choices_lines(entry.get("choices", [])):
+                print(line)
+            continue
         message = entry.get("text") or entry.get("general_message")
         if message:
             print(message)
@@ -1171,6 +1225,54 @@ def _cmd_history(args: argparse.Namespace) -> int:
             print(line)
         for line in _format_choices_lines(entry.get("choices", [])):
             print(line)
+    return 0
+
+
+def _cmd_reply(args: argparse.Namespace) -> int:
+    if args.clarify and args.status == "answered":
+        print("error: cannot combine --clarify with --status answered", file=sys.stderr)
+        return 1
+    reply_status = "needs_clarification" if args.clarify else (args.status or "answered")
+    file_path = _resolve_existing_file(args.file)
+    info = _ensure_daemon()
+    sid = _compute_session_id(file_path)
+    reply_url = f"{_base_url(info)}/api/sessions/{sid}/reply"
+    payload = {
+        "item_id": args.to,
+        "message": args.message,
+        "status": reply_status,
+    }
+
+    status, data = _http_json(
+        "POST",
+        reply_url,
+        token=info["token"],
+        payload=payload,
+        timeout=5.0,
+    )
+    if status == 404 and data.get("detail") == "Session not found":
+        _open_session(info, file_path, False, None, True)
+        status, data = _http_json(
+            "POST",
+            reply_url,
+            token=info["token"],
+            payload=payload,
+            timeout=5.0,
+        )
+
+    if status != 200:
+        print(f"error: reply failed ({status}): {data.get('detail', data)}", file=sys.stderr)
+        return 1
+
+    reply = data.get("reply") or {}
+    lines = [
+        "status: replied",
+        f"item_id: {reply.get('item_id', args.to)}",
+        f"item_status: {reply.get('status', reply_status)}",
+    ]
+    if reply.get("duplicate"):
+        lines.append("duplicate: true")
+    print("\n".join(lines))
     return 0
 
 
@@ -1342,6 +1444,23 @@ def build_parser() -> argparse.ArgumentParser:
     say_p.add_argument("file", help="Path to the HTML file")
     say_p.add_argument("message", help="Status message to display")
     say_p.set_defaults(func=_cmd_say)
+
+    reply_p = subparsers.add_parser("reply", help="Reply to a specific feedback item ID")
+    reply_p.add_argument("file", help="Path to the HTML file")
+    reply_p.add_argument("--to", required=True, help="Target item ID (e.g. B1.1)")
+    reply_p.add_argument("message", help="Reply text for the item")
+    reply_p.add_argument(
+        "--clarify",
+        action="store_true",
+        help="Mark the item as needing clarification instead of answered",
+    )
+    reply_p.add_argument(
+        "--status",
+        choices=("answered", "needs_clarification"),
+        default=None,
+        help="Explicit item status (default: answered)",
+    )
+    reply_p.set_defaults(func=_cmd_reply)
 
     reports_p = subparsers.add_parser("reports", help="List, search, and open saved reports")
     reports_p.add_argument("--all", action="store_true", help="Show reports across all projects")
