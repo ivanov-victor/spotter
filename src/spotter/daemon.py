@@ -673,6 +673,66 @@ async def _wait_for_disconnect(request: Request) -> None:
             return
 
 
+def _extract_html_title(html_text: str, fallback: str) -> str:
+    """Extract normalized title from first <title>, falling back to first <h1> or filename."""
+
+    class _TitleExtractor(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__(convert_charrefs=True)
+            self._in_title = False
+            self._in_h1 = False
+            self.title_parts: list[str] = []
+            self.h1_parts: list[str] = []
+            self.title_done = False
+            self.h1_done = False
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            lower = tag.lower()
+            if lower == "title" and not self.title_done:
+                self._in_title = True
+            elif lower == "h1" and not self.h1_done:
+                self._in_h1 = True
+
+        def handle_endtag(self, tag: str) -> None:
+            lower = tag.lower()
+            if lower == "title" and self._in_title:
+                self._in_title = False
+                if "".join(self.title_parts).strip():
+                    self.title_done = True
+            elif lower == "h1" and self._in_h1:
+                self._in_h1 = False
+                if "".join(self.h1_parts).strip():
+                    self.h1_done = True
+
+        def handle_data(self, data: str) -> None:
+            if self._in_title:
+                self.title_parts.append(data)
+            elif self._in_h1:
+                self.h1_parts.append(data)
+
+    parser = _TitleExtractor()
+    with contextlib.suppress(Exception):
+        parser.feed(html_text)
+        parser.close()
+
+    for candidate in ("".join(parser.title_parts), "".join(parser.h1_parts)):
+        cleaned = " ".join(candidate.split())
+        if cleaned:
+            return cleaned[:140]
+    return fallback
+
+
+def _read_html_title(path: Path, max_bytes: int = 65536) -> str:
+    """Read at most the leading prefix of an HTML file and extract its title."""
+    fallback = path.stem or path.name
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(max_bytes)
+    except OSError:
+        return fallback
+    return _extract_html_title(raw.decode("utf-8", errors="replace"), fallback)
+
+
 def _broadcast(session: SessionState, event_name: str, payload: dict[str, Any]) -> None:
     """Push an SSE event to all connected viewer queues for a session."""
     for queue in list(session.sse_queues):
@@ -1132,15 +1192,24 @@ def create_app(
                     },
                 )
 
-        if req.tool and conversation_id:
+        if not req.restore:
+            report_title = await asyncio.to_thread(_read_html_title, resolved)
+
             async with session.history_lock:
                 await run_history(
-                    History.link_dialog,
+                    History.register_report,
                     session,
+                    title=report_title,
                     project=project,
-                    tool=req.tool,
-                    conversation_id=conversation_id,
                 )
+                if req.tool and conversation_id:
+                    await run_history(
+                        History.link_dialog,
+                        session,
+                        project=project,
+                        tool=req.tool,
+                        conversation_id=conversation_id,
+                    )
 
         _prune_launch_keys()
         launch_key = secrets.token_urlsafe(32)
@@ -1152,6 +1221,21 @@ def create_app(
             "url": f"http://127.0.0.1:{port}/view/{sid}?k={launch_key}",
             "has_active_viewers": len(session.sse_queues) > 0,
         }
+
+    @app.get("/api/reports", dependencies=[Depends(verify_api_auth)])
+    async def list_reports_api(
+        project: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+        limit: int = Query(default=50),
+    ) -> dict[str, Any]:
+        clamped = max(1, min(limit, 500))
+        reports = await run_history(
+            History.list_reports,
+            project=project,
+            query=q,
+            limit=clamped,
+        )
+        return {"reports": reports}
 
     @app.get("/api/sessions/{session_id}/dialogs", dependencies=[Depends(verify_api_auth)])
     async def read_dialogs(session_id: str) -> dict[str, Any]:

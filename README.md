@@ -46,6 +46,8 @@ When auto-update is enabled, the next `spotter open` after a package upgrade syn
 - `spotter say <file.html> "<message>"` — posts a short agent status update into the browser sidebar.
 - `spotter history <file.html>` — shows the discussion in chronological order without consuming queued feedback. Use the original path to read or clear history after moving or deleting the HTML file.
 - `spotter history <file.html> --clear` — immediately clears the discussion and any queued pending feedback for that path. The **Clear** button in the history panel asks for confirmation (showing the queued count if any).
+- `spotter reports [--all] [-q <text>] [--json]` — lists and searches saved reports (current project by default, interactive picker in TTY, works offline).
+- `spotter path <name> [--mkdir]` — prints the default path under `~/.spotter/reports/<project>/<name>/` for a new temporary report outside Git.
 - `spotter stop` — gracefully stops the background daemon and removes `~/.spotter/daemon.json`.
 
 ## Review history
@@ -54,6 +56,7 @@ When auto-update is enabled, the next `spotter open` after a package upgrade syn
 - Each queued submission is bound to the file's SHA-256 hash: if the HTML changes or is replaced before `poll`, the old submission is never delivered automatically and is marked stale in the sidebar with a **Send again** button. Uncollected approvals expire on daemon restart and downgrade to feedback without choices.
 - Clearing history (`spotter history <file.html> --clear` or the sidebar **Clear** button) removes both visible history and queued pending items for that path while keeping the HTML file and open drafts.
 - Opening a report from Codex (`CODEX_THREAD_ID`) or Antigravity (`ANTIGRAVITY_ROOT_CONVERSATION_ID` / `ANTIGRAVITY_CONVERSATION_ID`) records the project, tool, and conversation link in `history.db` without duplicating entries or overwriting on plain terminal opens (and links survive history clearing).
+- New temporary reports can be stored centrally under `~/.spotter/reports/<project>/<report>/` via `spotter path <name> --mkdir`; existing files in repositories stay where they are and are indexed in `history.db` on `spotter open`.
 - `SPOTTER_HOME` must be a dedicated private directory owned by your user (symlinks are rejected; permissions are locked to `0700` / `0600`).
 
 ## Security Model
