@@ -41,6 +41,7 @@ class AnnotationItem(BaseModel):
     quote: str = ""
     heading: str = ""
     selector: str = ""
+    target_id: str = ""
     html_snippet: str = ""
     comment: str
 

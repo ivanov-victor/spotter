@@ -512,6 +512,26 @@
       color: #fef3c7;
     }
 
+    .target-state-pill {
+      display: inline-block;
+      margin-left: 6px;
+      padding: 0 5px;
+      border-radius: 4px;
+      font-size: 9.5px;
+      font-weight: 700;
+      vertical-align: middle;
+    }
+
+    .target-state-pill.state-updated {
+      background: rgba(59, 130, 246, 0.2);
+      color: #93c5fd;
+    }
+
+    .target-state-pill.state-deleted {
+      background: rgba(239, 68, 68, 0.2);
+      color: #fca5a5;
+    }
+
     .feed-item {
       flex: none;
       overflow-wrap: anywhere;
@@ -999,6 +1019,10 @@
           showSource: "Show in document",
           sourceUnavailable: "Could not verify the original fragment.",
           sourceHidden: "The original fragment is hidden.",
+          sourceUpdated: "Block text was updated.",
+          sourceDeleted: "Original block was removed.",
+          badgeBlockUpdated: "updated",
+          badgeBlockDeleted: "block removed",
           historyNote: "Note",
           historyInspect: "Inspect",
           emptyDrafts: "Select text or toggle Inspect [I] (or Alt+Click) to annotate elements.",
@@ -1056,6 +1080,10 @@
           showSource: "Показать в документе",
           sourceUnavailable: "Не удалось подтвердить исходный фрагмент.",
           sourceHidden: "Исходный фрагмент скрыт.",
+          sourceUpdated: "Текст блока обновлён.",
+          sourceDeleted: "Исходный блок удалён.",
+          badgeBlockUpdated: "обновлён",
+          badgeBlockDeleted: "блок удалён",
           historyNote: "Заметка",
           historyInspect: "Инспектор",
           emptyDrafts: "Выделите текст или включите Инспектор [I] (либо Alt+Click), чтобы добавить заметку.",
@@ -1189,6 +1217,7 @@
       let deliveredIds = new Set();
       let staleIds = new Set();
       let clearedThrough = 0;
+      let targetStates = {};
 
       const iframe = document.getElementById("artifact");
       const fileNameEl = document.getElementById("fileName");
@@ -1278,8 +1307,31 @@
         return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       }
 
-      function historyEntry(comment, annotation) {
-        const linked = Boolean(annotation?.selector && (annotation.quote || annotation.html_snippet));
+      function syncTargetStates() {
+        if (!iframePort) return;
+        const targets = [];
+        for (const batch of sentHistory) {
+          for (const it of batch.items || []) {
+            if (it && it.item_id && it.target_id) {
+              targets.push({
+                item_id: it.item_id,
+                target_id: it.target_id,
+                selector: it.selector || "",
+                quote: it.quote || "",
+                kind: it.kind || "element"
+              });
+            }
+          }
+        }
+        postToIframe({ type: "spotter:check_targets", targets });
+      }
+
+      function historyEntry(comment, annotation, itemId) {
+        const hasTargetId = Boolean(annotation?.target_id);
+        const linked = Boolean(
+          (hasTargetId || annotation?.selector) &&
+          (hasTargetId || annotation.quote || annotation.html_snippet)
+        );
         const entry = document.createElement(linked ? "button" : "div");
         entry.className = "history-entry";
         const source = document.createElement("span");
@@ -1300,17 +1352,53 @@
         text.textContent = comment;
         entry.appendChild(text);
         if (linked) {
+          const original = {
+            target_id: annotation.target_id || "",
+            selector: annotation.selector || "",
+            quote: annotation.quote || "",
+            heading: annotation.heading || "",
+            html_snippet: annotation.html_snippet || "",
+            kind: annotation.kind || "element"
+          };
           entry.type = "button";
           entry.title = t("showSource");
           source.textContent += " ↗";
-          entry.addEventListener("click", () => {
-            if (!iframePort) return showToast(t("sourceUnavailable"), true);
-            const { selector, quote, heading, html_snippet, kind } = annotation;
+          entry.addEventListener("mouseenter", () => {
+            if (!iframePort) return;
             postToIframe({
-              type: "spotter:highlight", selector, scrollIntoView: true,
-              original: { quote, heading, html_snippet, kind }
+              type: "spotter:highlight",
+              selector: annotation.selector || "",
+              scrollIntoView: false,
+              hover: true,
+              original
             });
           });
+          entry.addEventListener("mouseleave", () => {
+            if (!iframePort) return;
+            postToIframe({
+              type: "spotter:highlight",
+              selector: null,
+              scrollIntoView: false,
+              hover: true
+            });
+          });
+          entry.addEventListener("click", () => {
+            if (!iframePort) return showToast(t("sourceUnavailable"), true);
+            postToIframe({
+              type: "spotter:highlight",
+              selector: annotation.selector || "",
+              scrollIntoView: true,
+              original
+            });
+          });
+        }
+        if (itemId && (targetStates[itemId] === "updated" || targetStates[itemId] === "deleted")) {
+          const badge = document.createElement("span");
+          badge.className = "target-state-pill state-" + targetStates[itemId];
+          badge.textContent = t(
+            targetStates[itemId] === "deleted" ? "badgeBlockDeleted" : "badgeBlockUpdated"
+          );
+          source.appendChild(badge);
         }
         return entry;
       }
@@ -1372,7 +1460,10 @@
         activityCollapsed = false;
       }
 
-      function renderActivity() {
+      function renderActivity(opts) {
+        const prevScrollTop = activityBody.scrollTop;
+        const wasNearBottom =
+          activityBody.scrollHeight - activityBody.scrollTop - activityBody.clientHeight <= 36;
         const items = [];
         agentMessages.forEach((m) => items.push({ type: "agent", ts: m.ts || 0, text: m.text }));
         sentHistory.forEach((b) => items.push({
@@ -1457,6 +1548,9 @@
                 wrap.className = "history-item-wrap status-" + st;
                 wrap.dataset.itemId = it.item_id;
                 wrap.dataset.status = st;
+                if (targetStates[it.item_id]) {
+                  wrap.dataset.targetState = targetStates[it.item_id];
+                }
 
                 const head = document.createElement("div");
                 head.className = "history-item-head";
@@ -1470,7 +1564,7 @@
                 wrap.appendChild(head);
 
                 const ann = it.kind === "general" ? undefined : it;
-                wrap.appendChild(historyEntry(it.comment, ann));
+                wrap.appendChild(historyEntry(it.comment, ann, it.item_id));
 
                 const reps = itemReplies[it.item_id] || [];
                 if (reps.length > 0) {
@@ -1513,7 +1607,8 @@
                     if (displayedRevision) resendPayload.revision = displayedRevision;
                     const res = await apiPost("feedback", resendPayload);
                     recordSubmittedBatch(res.batch);
-                    renderActivity();
+                    syncTargetStates();
+                    renderActivity({ scrollToBottom: true });
                     showToast(t("sentToast"), false);
                   } catch (err) {
                     showToast(String(err), true);
@@ -1537,15 +1632,18 @@
           activityBody.appendChild(empty);
         }
 
-        // Keep the start of a long submission visible.
+        // Keep reading position unless the user was near the bottom or just submitted.
+        const shouldScroll = Boolean(opts && opts.scrollToBottom) || wasNearBottom;
         const last = activityBody.lastElementChild;
-        if (last) {
+        if (shouldScroll && last) {
           if (last.offsetHeight > activityBody.clientHeight) {
             const top = activityBody.getBoundingClientRect().top + activityBody.clientTop;
             activityBody.scrollTop += last.getBoundingClientRect().top - top;
           } else {
             activityBody.scrollTop = activityBody.scrollHeight;
           }
+        } else {
+          activityBody.scrollTop = prevScrollTop;
         }
       }
 
@@ -1829,8 +1927,8 @@
           return;
         }
         const sent = new Map(drafts.map((draft) => [draft.id, draft.comment]));
-        const annotations = drafts.map(({ kind, quote, heading, selector, html_snippet, comment }) => ({
-          kind, quote, heading, selector, html_snippet, comment
+        const annotations = drafts.map(({ kind, quote, heading, selector, target_id, html_snippet, comment }) => ({
+          kind, quote, heading, selector, target_id: target_id || "", html_snippet, comment
         }));
         const activeChoices = approve ? getActiveChoices() : [];
         const payload = approve ? {
@@ -1870,8 +1968,9 @@
             renderChoices();
           }
           recordSubmittedBatch(res.batch);
+          syncTargetStates();
           renderDrafts();
-          renderActivity();
+          renderActivity({ scrollToBottom: true });
           postToIframe({ type: "spotter:highlight", selector: null, scrollIntoView: false });
           syncPins();
           showToast(t(approve ? "approvedToast" : "sentToast"), false);
@@ -1904,6 +2003,9 @@
 
       draftsList.addEventListener("mouseleave", () => {
         postToIframe({ type: "spotter:highlight", selector: null, draftHover: true });
+      });
+      activityBody.addEventListener("mouseleave", () => {
+        postToIframe({ type: "spotter:highlight", selector: null, hover: true });
       });
 
       jsToggleBtn.addEventListener("click", handleToggleJs);
@@ -2012,8 +2114,18 @@
             });
           }
           syncPins();
+          syncTargetStates();
+        } else if (msg.type === "spotter:target_states" && msg.states && typeof msg.states === "object") {
+          targetStates = Object.assign({}, msg.states);
+          renderActivity();
+        } else if (msg.type === "spotter:source_updated") {
+          showToast(t("sourceUpdated"), false);
         } else if (msg.type === "spotter:source_unavailable") {
-          showToast(t(msg.hidden ? "sourceHidden" : "sourceUnavailable"), true);
+          if (msg.reason === "deleted") {
+            showToast(t("sourceDeleted"), true);
+          } else {
+            showToast(t(msg.hidden ? "sourceHidden" : "sourceUnavailable"), true);
+          }
         } else if (msg.type === "spotter:open_link" && typeof msg.url === "string") {
           try {
             const parsed = new URL(msg.url);
@@ -2052,6 +2164,7 @@
             quote: typeof p.quote === "string" ? p.quote : "",
             heading: typeof p.heading === "string" ? p.heading : "",
             selector: typeof p.selector === "string" ? p.selector : "",
+            target_id: typeof p.target_id === "string" ? p.target_id : "",
             html_snippet: typeof p.html_snippet === "string" ? p.html_snippet : "",
             comment
           };

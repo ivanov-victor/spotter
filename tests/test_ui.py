@@ -313,7 +313,7 @@ def test_history_source_jump_and_nested_details_expand(
         """<!doctype html><html><body>
         <details id="outer"><summary>Outer</summary>
           <details id="inner"><summary>Inner</summary>
-            <p id="secret">Keep for seven days.</p>
+            <p>Keep for seven days.</p>
           </details>
         </details>
         </body></html>"""
@@ -323,9 +323,9 @@ def test_history_source_jump_and_nested_details_expand(
     frame = page.frame_locator("#artifact")
     frame.locator("#outer > summary").click()
     frame.locator("#inner > summary").click()
-    expect(frame.locator("#secret")).to_be_visible()
+    expect(frame.locator("#inner p")).to_be_visible()
 
-    _add_inspect_note(page, "#secret", "Check retention")
+    _add_inspect_note(page, "#inner p", "Check retention")
     page.locator("#sendBtn").click()
     expect(page.locator("#activityCount")).to_have_text("1")
 
@@ -337,21 +337,21 @@ def test_history_source_jump_and_nested_details_expand(
     page.locator("#activityBody button.history-entry").click()
     expect(frame.locator("#outer")).to_have_attribute("open", "")
     expect(frame.locator("#inner")).to_have_attribute("open", "")
-    expect(frame.locator("#secret")).to_be_visible()
+    expect(frame.locator("#inner p")).to_be_visible()
 
-    # Change target text on disk -> jump refuses to open collapsed details and warns.
+    # Positional selector without ID: changing text refuses to open collapsed details and warns.
     artifact.write_text(
         """<!doctype html><html><body>
         <details id="outer"><summary>Outer</summary>
           <details id="inner"><summary>Inner</summary>
-            <p id="secret">Different content</p>
+            <p>Different content</p>
           </details>
         </details>
         </body></html>""",
         encoding="utf-8",
     )
     expect(frame.locator("#outer")).not_to_have_attribute("open", "")
-    expect(frame.locator("#secret")).to_have_text("Different content")
+    expect(frame.locator("#inner p")).to_have_text("Different content")
     page.locator("#activityBody button.history-entry").click()
     expect(frame.locator("#outer")).not_to_have_attribute("open", "")
     expect(page.locator("#toast")).to_contain_text("Could not verify")
@@ -559,4 +559,120 @@ def test_item_ids_statuses_replies_and_unanswered_filter(
     )
     expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_have_attribute(
         "data-status", "received"
+    )
+
+
+def test_stable_target_id_survives_edit_move_delete_and_preserves_scroll(
+    page: Page, start_spotter: Callable[..., SpotterServer]
+) -> None:
+    spotter = start_spotter(watch_interval=0.1)
+    artifact, sid, url = spotter.open_artifact(
+        """<!doctype html><html><body>
+        <section><h2 id="intro">Intro</h2><p id="timeline" class="v1">Launch in <b>May</b></p></section>
+        </body></html>"""
+    )
+    _open_review(page, url)
+
+    frame = page.frame_locator("#artifact")
+    # Annotate nested inline <b> inside #timeline -> captures target_id="timeline"
+    # and must NOT show a false "updated" badge before the HTML changes.
+    _add_inspect_note(page, "#timeline b", "Check date")
+    page.locator("#sendBtn").click()
+    expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_have_attribute(
+        "data-target-state", "ok"
+    )
+    expect(page.locator(".target-state-pill")).to_have_count(0)
+
+    polled = spotter.poll(sid)
+    assert polled["annotations"][0]["target_id"] == "timeline"
+
+    # Change class, move #timeline below a newly inserted section, and edit text.
+    artifact.write_text(
+        """<!doctype html><html><body>
+        <section><h2>New Summary</h2><p>Inserted at top.</p></section>
+        <div style="height:1200px"></div>
+        <section><p id="timeline" class="v2">Launch in <b>June</b></p></section>
+        </body></html>""",
+        encoding="utf-8",
+    )
+    expect(frame.locator("#timeline")).to_contain_text("June")
+    expect(page.locator(".target-state-pill.state-updated")).to_have_text("updated")
+
+    # Click jump still resolves #timeline, scrolls to it, and notifies text updated.
+    page.locator("#activityBody button.history-entry").click()
+    expect(page.locator("#toast")).to_contain_text("Block text was updated.")
+
+    # Remove #timeline completely -> history keeps comment/reply and marks block removed.
+    spotter.reply(sid, "B1.1", "Moved launch to June.")
+    artifact.write_text(
+        "<!doctype html><html><body><section><h2>Only Summary</h2></section></body></html>",
+        encoding="utf-8",
+    )
+    expect(frame.locator("h2")).to_have_text("Only Summary")
+    expect(page.locator(".target-state-pill.state-deleted")).to_have_text("block removed")
+    expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_contain_text(
+        "Moved launch to June."
+    )
+    page.locator("#activityBody button.history-entry").click()
+    expect(page.locator("#toast")).to_contain_text("Original block was removed.")
+
+    # Non-intrusive scroll: add enough items to overflow #activityBody, scroll to top,
+    # emit a live reply, and confirm scrollTop does not jump to the bottom.
+    for i in range(8):
+        page.locator("#generalInput").fill(f"Overflow question {i} " + ("detail " * 8))
+        page.locator("#sendBtn").click()
+    expect(page.locator("#activityCount")).to_have_text("9")
+    spotter.poll(sid)
+
+    page.locator("#activityBody").evaluate("el => { el.scrollTop = 0; }")
+    scroll_height = page.locator("#activityBody").evaluate("el => el.scrollHeight")
+    client_height = page.locator("#activityBody").evaluate("el => el.clientHeight")
+    assert scroll_height > client_height
+
+    spotter.reply(sid, "B9.1", "Live reply while reading top.")
+    expect(page.locator('.history-item-wrap[data-item-id="B9.1"]')).to_have_attribute(
+        "data-status", "answered"
+    )
+    assert page.locator("#activityBody").evaluate("el => el.scrollTop") == 0
+
+
+def test_target_id_disambiguates_dom_id_and_data_spotter_id(
+    page: Page, start_spotter: Callable[..., SpotterServer]
+) -> None:
+    spotter = start_spotter(watch_interval=0.1)
+    artifact, sid, url = spotter.open_artifact(
+        """<!doctype html><html><body>
+        <p id="shared">By DOM ID</p>
+        <div data-spotter-id="shared">By Data Attr</div>
+        </body></html>"""
+    )
+    _open_review(page, url)
+
+    _add_inspect_note(page, "#shared", "DOM id note")
+    _add_inspect_note(page, '[data-spotter-id="shared"]', "Data attr note")
+    page.locator("#sendBtn").click()
+    expect(page.locator(".history-item-wrap")).to_have_count(2)
+
+    polled = spotter.poll(sid)
+    assert [a["target_id"] for a in polled["annotations"]] == [
+        "shared",
+        "data-spotter-id:shared",
+    ]
+    expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_have_attribute(
+        "data-target-state", "ok"
+    )
+    expect(page.locator('.history-item-wrap[data-item-id="B1.2"]')).to_have_attribute(
+        "data-target-state", "ok"
+    )
+
+    # Removing only [data-spotter-id="shared"] leaves #shared intact ("ok").
+    artifact.write_text(
+        '<!doctype html><html><body><p id="shared">By DOM ID</p></body></html>',
+        encoding="utf-8",
+    )
+    expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_have_attribute(
+        "data-target-state", "ok"
+    )
+    expect(page.locator('.history-item-wrap[data-item-id="B1.2"]')).to_have_attribute(
+        "data-target-state", "deleted"
     )

@@ -168,11 +168,77 @@
     return el;
   }
 
+  const _INLINE_TAGS = new Set([
+    "a", "abbr", "b", "cite", "code", "em", "i", "kbd", "mark",
+    "q", "s", "small", "span", "strong", "sub", "sup", "time", "u"
+  ]);
+
+  function _uniqueDataSpotterId(el) {
+    if (!el || !el.getAttribute) return "";
+    const val = (el.getAttribute("data-spotter-id") || "").trim();
+    if (!val) return "";
+    try {
+      if (document.querySelectorAll('[data-spotter-id="' + CSS.escape(val) + '"]').length === 1) {
+        return val;
+      }
+    } catch (_) {}
+    return "";
+  }
+
+  function _uniqueDomId(el) {
+    if (!el || !el.id) return "";
+    try {
+      if (document.querySelectorAll("#" + CSS.escape(el.id)).length === 1) {
+        return el.id;
+      }
+    } catch (_) {}
+    return "";
+  }
+
+  function extractTargetId(el) {
+    let cur = el;
+    let steps = 0;
+    while (cur && cur.nodeType === Node.ELEMENT_NODE && cur !== document.body && steps < 8) {
+      const dataId = _uniqueDataSpotterId(cur);
+      if (dataId) return "data-spotter-id:" + dataId;
+      const domId = _uniqueDomId(cur);
+      if (domId) return domId;
+      if (!_INLINE_TAGS.has(cur.tagName.toLowerCase())) break;
+      cur = cur.parentElement;
+      steps += 1;
+    }
+    return "";
+  }
+
+  function findUniqueByTargetId(targetId) {
+    const clean = (targetId || "").trim();
+    if (!clean) return null;
+    try {
+      if (clean.startsWith("data-spotter-id:")) {
+        const attrVal = clean.slice("data-spotter-id:".length);
+        if (!attrVal) return null;
+        const byData = document.querySelectorAll('[data-spotter-id="' + CSS.escape(attrVal) + '"]');
+        if (byData.length === 1) return byData[0];
+        if (byData.length > 1) return "ambiguous";
+        return null;
+      }
+      const byId = document.querySelectorAll("#" + CSS.escape(clean));
+      if (byId.length === 1) return byId[0];
+      if (byId.length > 1) return "ambiguous";
+    } catch (_) {}
+    return null;
+  }
+
   function buildSelector(el) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return "";
     if (el === document.documentElement) return "html";
-    if (el.id && document.querySelectorAll("#" + CSS.escape(el.id)).length === 1) {
-      return "#" + CSS.escape(el.id);
+    const dataId = _uniqueDataSpotterId(el);
+    if (dataId) {
+      return '[data-spotter-id="' + CSS.escape(dataId) + '"]';
+    }
+    const domId = _uniqueDomId(el);
+    if (domId) {
+      return "#" + CSS.escape(domId);
     }
 
     const parts = [];
@@ -339,26 +405,43 @@
     const quote = normalizeText(quoteOverride || el.innerText || el.textContent, 160);
     const heading = findNearestHeading(el);
     const selector = buildSelector(el);
+    const target_id = extractTargetId(el);
     const html_snippet = normalizeText(el.outerHTML, 300);
-    return { kind, quote, heading, selector, html_snippet };
+    return { kind, quote, heading, selector, target_id, html_snippet };
+  }
+
+  function isDirectTarget(el, original) {
+    const selector = original && original.selector;
+    if (!selector) return true;
+    try {
+      return el.matches(selector);
+    } catch (_) {
+      return true;
+    }
+  }
+
+  function matchesCapturedText(el, original) {
+    if (!original || !original.quote) return true;
+    const text = el.innerText || el.textContent;
+    if (original.kind === "element" && isDirectTarget(el, original)) {
+      return normalizeText(text, 160) === original.quote;
+    }
+    // Text selections and inline children promoted to a parent block ID match by substring.
+    const quote = original.quote;
+    const fragment = quote.length === 160 && quote.endsWith("…") ? quote.slice(0, -1) : quote;
+    return normalizeText(text, Infinity).includes(fragment);
   }
 
   // A positional selector can point to a different block after a reload.
   function historyTarget(selector, original) {
+    if (!selector) return null;
     const matches = document.querySelectorAll(selector);
     if (matches.length !== 1) return null;
     const el = matches[0];
     if (original.heading && findNearestHeading(el) !== original.heading) return null;
     if (original.html_snippet && normalizeText(el.outerHTML, 300) !== original.html_snippet) return null;
     if (!original.quote) return original.html_snippet ? el : null;
-    const text = el.innerText || el.textContent;
-    if (original.kind === "element") {
-      return normalizeText(text, 160) === original.quote ? el : null;
-    }
-    // Selected text may be a substring, truncated by normalizeText at capture.
-    const quote = original.quote;
-    const fragment = quote.length === 160 && quote.endsWith("…") ? quote.slice(0, -1) : quote;
-    return normalizeText(text, Infinity).includes(fragment) ? el : null;
+    return matchesCapturedText(el, original) ? el : null;
   }
 
   function clearSidebarHighlight() {
@@ -376,17 +459,51 @@
   }
 
   function highlightSource(msg) {
-    // Crossing the drafts panel must not interrupt a history jump.
-    if (msg.draftHover && historyFrame !== null) return;
+    // Crossing the drafts or history panel must not interrupt a click jump.
+    if ((msg.draftHover || msg.hover) && historyFrame !== null) return;
     clearSidebarHighlight();
-    if (!msg.selector) return;
-    const el = msg.original
-      ? historyTarget(msg.selector, msg.original)
-      : document.querySelector(msg.selector);
-    if (!el) {
-      if (msg.original) postToShell({ type: "spotter:source_unavailable" });
+    const hasTargetId = Boolean(msg.original && msg.original.target_id);
+    if (!msg.selector && !hasTargetId) return;
+
+    let el = null;
+    let isUpdated = false;
+    if (msg.original && hasTargetId) {
+      const found = findUniqueByTargetId(msg.original.target_id);
+      if (found === null || found === "ambiguous") {
+        if (!msg.hover) {
+          postToShell({
+            type: "spotter:source_unavailable",
+            reason: found === "ambiguous" ? "ambiguous" : "deleted"
+          });
+        }
+        return;
+      }
+      el = found;
+      const checkOrig = Object.assign({}, msg.original, {
+        selector: msg.selector || msg.original.selector || ""
+      });
+      if (msg.original.quote && !matchesCapturedText(el, checkOrig)) {
+        isUpdated = true;
+      }
+    } else if (msg.original) {
+      el = historyTarget(msg.selector, msg.original);
+      if (!el) {
+        if (!msg.hover) postToShell({ type: "spotter:source_unavailable" });
+        return;
+      }
+    } else {
+      el = document.querySelector(msg.selector);
+      if (!el) return;
+    }
+
+    if (msg.hover) {
+      const rect = visibleRect(el);
+      if (!rect) return;
+      sidebarHighlightEl = el;
+      positionRectBox(sidebarBox, rect);
       return;
     }
+
     if (msg.original) {
       // Only reveal verified targets. Leave the disclosure closed for its own summary.
       for (let child = el; child.parentElement; child = child.parentElement) {
@@ -401,6 +518,9 @@
       }
     }
     if (msg.scrollIntoView) el.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (isUpdated) {
+      postToShell({ type: "spotter:source_updated" });
+    }
     if (!msg.original) {
       sidebarHighlightEl = el;
       positionRectBox(sidebarBox, el.getBoundingClientRect());
@@ -729,6 +849,22 @@
         }
       }
       emitChoices(null, { restored: true });
+    } else if (msg.type === "spotter:check_targets" && Array.isArray(msg.targets)) {
+      const states = {};
+      for (const entry of msg.targets) {
+        if (!entry || !entry.item_id || !entry.target_id) continue;
+        const found = findUniqueByTargetId(entry.target_id);
+        if (found === null) {
+          states[entry.item_id] = "deleted";
+        } else if (found === "ambiguous") {
+          states[entry.item_id] = "ambiguous";
+        } else if (entry.quote && !matchesCapturedText(found, entry)) {
+          states[entry.item_id] = "updated";
+        } else {
+          states[entry.item_id] = "ok";
+        }
+      }
+      postToShell({ type: "spotter:target_states", states });
     } else if (msg.type === "spotter:highlight") {
       try {
         highlightSource(msg);

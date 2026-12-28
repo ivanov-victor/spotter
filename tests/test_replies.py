@@ -38,7 +38,14 @@ def test_two_batches_before_one_poll_and_out_of_order_replies(tmp_path: Path) ->
             f"{url}/feedback",
             json={
                 "general_message": "First general",
-                "annotations": [{"kind": "text", "quote": "Plan V1", "comment": "Why V1?"}],
+                "annotations": [
+                    {
+                        "kind": "text",
+                        "quote": "Plan V1",
+                        "target_id": "h",
+                        "comment": "Why V1?",
+                    }
+                ],
             },
         ).raise_for_status().json()["batch"]
         b2 = client.post(
@@ -60,6 +67,8 @@ def test_two_batches_before_one_poll_and_out_of_order_replies(tmp_path: Path) ->
         assert polled["general_message"] == "First general"
         assert [a["comment"] for a in polled["annotations"]] == ["Why V1?", "Make bigger"]
         assert [a["item_id"] for a in polled["annotations"]] == ["B1.2", "B2.1"]
+        assert polled["annotations"][0]["target_id"] == "h"
+        assert polled["items"][1]["target_id"] == "h"
         assert [b["batch_id"] for b in polled["batches"]] == ["B1", "B2"]
         assert [i["item_id"] for i in polled["items"]] == ["B1.1", "B1.2", "B2.1"]
 
@@ -67,6 +76,7 @@ def test_two_batches_before_one_poll_and_out_of_order_replies(tmp_path: Path) ->
         assert "batches: B1, B2" in formatted
         assert "General message:\n[B1.1] First general" in formatted
         assert "1. [B1.2] [text]" in formatted
+        assert "Block ID: h" in formatted
         assert "2. [B2.1] [element]" in formatted
 
         # Reply out of order: B2.1 answered, B1.1 needs clarification -> answered; skip B1.2.
@@ -163,6 +173,7 @@ def test_cli_reply_and_history_formatting(tmp_path: Path, monkeypatch, capsys) -
                                 "batch_id": "B1",
                                 "kind": "text",
                                 "quote": "Hello",
+                                "target_id": "intro-p",
                                 "selector": "#intro > p",
                                 "html_snippet": "<p>Hello</p>",
                                 "comment": "Why?",
@@ -212,5 +223,6 @@ def test_cli_reply_and_history_formatting(tmp_path: Path, monkeypatch, capsys) -
     assert "[B1.1] [answered] [general]" in hist_out
     assert "-> [answered] Checked!" in hist_out
     assert "[B1.2] [received] [text]" in hist_out
+    assert "Block ID: intro-p" in hist_out
     assert "Selector: #intro > p" in hist_out
     assert "HTML: <p>Hello</p>" in hist_out
