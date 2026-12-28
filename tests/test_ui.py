@@ -797,7 +797,11 @@ def test_duplicate_text_without_id_jumps_to_annotated_occurrence_only(
     expect(frame.locator("section:nth-of-type(2) p")).to_have_text(
         "Changed second sentence."
     )
+    page.reload()
+    expect(page.locator("#approveBtn")).to_be_enabled()
+    frame.locator("section:nth-of-type(2) p").scroll_into_view_if_needed()
     expect(frame.locator("section:nth-of-type(2) p")).to_be_in_viewport()
+    expect(frame.locator("section:nth-of-type(1) p")).not_to_be_in_viewport()
 
     page.locator("#activityBody button.history-entry").click()
     expect(page.locator("#toast")).to_contain_text("Could not verify")
@@ -838,6 +842,12 @@ def test_keyboard_shortcuts_toggle_inspect_escape_and_submit(
     page.keyboard.press("Escape")
     expect(overlay_host).not_to_be_focused()
     expect(inspect_btn).to_have_class(active_re)
+
+    # Confirm Inspect genuinely stayed active (without racing postMessage) by reopening popover.
+    frame.locator("#p1").click()
+    expect(overlay_host).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(overlay_host).not_to_be_focused()
     expect(page.locator("#draftsCount")).to_have_text("0")
 
     page.keyboard.press("Escape")
