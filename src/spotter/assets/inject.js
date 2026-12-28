@@ -200,7 +200,7 @@
     let steps = 0;
     while (cur && cur.nodeType === Node.ELEMENT_NODE && cur !== document.body && steps < 8) {
       const dataId = _uniqueDataSpotterId(cur);
-      if (dataId) return dataId;
+      if (dataId) return "data-spotter-id:" + dataId;
       const domId = _uniqueDomId(cur);
       if (domId) return domId;
       if (!_INLINE_TAGS.has(cur.tagName.toLowerCase())) break;
@@ -214,9 +214,14 @@
     const clean = (targetId || "").trim();
     if (!clean) return null;
     try {
-      const byData = document.querySelectorAll('[data-spotter-id="' + CSS.escape(clean) + '"]');
-      if (byData.length === 1) return byData[0];
-      if (byData.length > 1) return "ambiguous";
+      if (clean.startsWith("data-spotter-id:")) {
+        const attrVal = clean.slice("data-spotter-id:".length);
+        if (!attrVal) return null;
+        const byData = document.querySelectorAll('[data-spotter-id="' + CSS.escape(attrVal) + '"]');
+        if (byData.length === 1) return byData[0];
+        if (byData.length > 1) return "ambiguous";
+        return null;
+      }
       const byId = document.querySelectorAll("#" + CSS.escape(clean));
       if (byId.length === 1) return byId[0];
       if (byId.length > 1) return "ambiguous";
@@ -405,13 +410,23 @@
     return { kind, quote, heading, selector, target_id, html_snippet };
   }
 
+  function isDirectTarget(el, original) {
+    const selector = original && original.selector;
+    if (!selector) return true;
+    try {
+      return el.matches(selector);
+    } catch (_) {
+      return true;
+    }
+  }
+
   function matchesCapturedText(el, original) {
     if (!original || !original.quote) return true;
     const text = el.innerText || el.textContent;
-    if (original.kind === "element") {
+    if (original.kind === "element" && isDirectTarget(el, original)) {
       return normalizeText(text, 160) === original.quote;
     }
-    // Selected text may be a substring, truncated by normalizeText at capture.
+    // Text selections and inline children promoted to a parent block ID match by substring.
     const quote = original.quote;
     const fragment = quote.length === 160 && quote.endsWith("…") ? quote.slice(0, -1) : quote;
     return normalizeText(text, Infinity).includes(fragment);
@@ -464,7 +479,10 @@
         return;
       }
       el = found;
-      if (msg.original.quote && !matchesCapturedText(el, msg.original)) {
+      const checkOrig = Object.assign({}, msg.original, {
+        selector: msg.selector || msg.original.selector || ""
+      });
+      if (msg.original.quote && !matchesCapturedText(el, checkOrig)) {
         isUpdated = true;
       }
     } else if (msg.original) {

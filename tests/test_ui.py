@@ -574,10 +574,14 @@ def test_stable_target_id_survives_edit_move_delete_and_preserves_scroll(
     _open_review(page, url)
 
     frame = page.frame_locator("#artifact")
-    # Annotate nested inline <b> inside #timeline -> captures target_id="timeline".
+    # Annotate nested inline <b> inside #timeline -> captures target_id="timeline"
+    # and must NOT show a false "updated" badge before the HTML changes.
     _add_inspect_note(page, "#timeline b", "Check date")
     page.locator("#sendBtn").click()
-    expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_have_count(1)
+    expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_have_attribute(
+        "data-target-state", "ok"
+    )
+    expect(page.locator(".target-state-pill")).to_have_count(0)
 
     polled = spotter.poll(sid)
     assert polled["annotations"][0]["target_id"] == "timeline"
@@ -612,6 +616,16 @@ def test_stable_target_id_survives_edit_move_delete_and_preserves_scroll(
     page.locator("#activityBody button.history-entry").click()
     expect(page.locator("#toast")).to_contain_text("Original block was removed.")
 
+    # Moving mouse from history button onto its reply must emit mouseleave.
+    mouseleave_fired = page.locator("#activityBody button.history-entry").evaluate(
+        """btn => new Promise(resolve => {
+            btn.addEventListener('mouseleave', () => resolve(true), { once: true });
+            btn.dispatchEvent(new MouseEvent('mouseenter'));
+            btn.dispatchEvent(new MouseEvent('mouseleave'));
+        })"""
+    )
+    assert mouseleave_fired is True
+
     # Non-intrusive scroll: add enough items to overflow #activityBody, scroll to top,
     # emit a live reply, and confirm scrollTop does not jump to the bottom.
     for i in range(8):
@@ -630,3 +644,45 @@ def test_stable_target_id_survives_edit_move_delete_and_preserves_scroll(
         "data-status", "answered"
     )
     assert page.locator("#activityBody").evaluate("el => el.scrollTop") == 0
+
+
+def test_target_id_disambiguates_dom_id_and_data_spotter_id(
+    page: Page, start_spotter: Callable[..., SpotterServer]
+) -> None:
+    spotter = start_spotter(watch_interval=0.1)
+    artifact, sid, url = spotter.open_artifact(
+        """<!doctype html><html><body>
+        <p id="shared">By DOM ID</p>
+        <div data-spotter-id="shared">By Data Attr</div>
+        </body></html>"""
+    )
+    _open_review(page, url)
+
+    _add_inspect_note(page, "#shared", "DOM id note")
+    _add_inspect_note(page, '[data-spotter-id="shared"]', "Data attr note")
+    page.locator("#sendBtn").click()
+    expect(page.locator(".history-item-wrap")).to_have_count(2)
+
+    polled = spotter.poll(sid)
+    assert [a["target_id"] for a in polled["annotations"]] == [
+        "shared",
+        "data-spotter-id:shared",
+    ]
+    expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_have_attribute(
+        "data-target-state", "ok"
+    )
+    expect(page.locator('.history-item-wrap[data-item-id="B1.2"]')).to_have_attribute(
+        "data-target-state", "ok"
+    )
+
+    # Removing only [data-spotter-id="shared"] leaves #shared intact ("ok").
+    artifact.write_text(
+        '<!doctype html><html><body><p id="shared">By DOM ID</p></body></html>',
+        encoding="utf-8",
+    )
+    expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_have_attribute(
+        "data-target-state", "ok"
+    )
+    expect(page.locator('.history-item-wrap[data-item-id="B1.2"]')).to_have_attribute(
+        "data-target-state", "deleted"
+    )

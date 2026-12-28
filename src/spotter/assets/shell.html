@@ -1316,6 +1316,7 @@
               targets.push({
                 item_id: it.item_id,
                 target_id: it.target_id,
+                selector: it.selector || "",
                 quote: it.quote || "",
                 kind: it.kind || "element"
               });
@@ -1353,6 +1354,7 @@
         if (linked) {
           const original = {
             target_id: annotation.target_id || "",
+            selector: annotation.selector || "",
             quote: annotation.quote || "",
             heading: annotation.heading || "",
             html_snippet: annotation.html_snippet || "",
@@ -1369,6 +1371,15 @@
               scrollIntoView: false,
               hover: true,
               original
+            });
+          });
+          entry.addEventListener("mouseleave", () => {
+            if (!iframePort) return;
+            postToIframe({
+              type: "spotter:highlight",
+              selector: null,
+              scrollIntoView: false,
+              hover: true
             });
           });
           entry.addEventListener("click", () => {
