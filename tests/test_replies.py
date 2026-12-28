@@ -226,3 +226,123 @@ def test_cli_reply_and_history_formatting(tmp_path: Path, monkeypatch, capsys) -
     assert "Block ID: intro-p" in hist_out
     assert "Selector: #intro > p" in hist_out
     assert "HTML: <p>Hello</p>" in hist_out
+
+
+def test_reply_changed_targets_normalization_dedupe_cli_and_migration(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from spotter.history import History
+
+    # Verify migration adds changed_targets to an older item_replies table.
+    legacy_home = tmp_path / "legacy_home"
+    legacy_home.mkdir()
+    legacy_home.chmod(0o700)
+    db_path = legacy_home / "history.db"
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute(
+            """
+            CREATE TABLE item_replies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                path TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                history_id INTEGER NOT NULL,
+                batch_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                message TEXT NOT NULL,
+                ts REAL NOT NULL
+            )
+            """
+        )
+    History(legacy_home)
+    with closing(sqlite3.connect(db_path)) as db:
+        cols = {row[1] for row in db.execute("PRAGMA table_info(item_replies)")}
+    assert "changed_targets" in cols
+
+    with session_client(tmp_path) as (client, artifact, sid, url):
+        client.post(f"{url}/feedback", json={"general_message": "Add table"}).raise_for_status()
+        client.get(f"{url}/poll?timeout=0.01").raise_for_status()
+
+        # Control chars rejected with 400.
+        assert (
+            client.post(
+                f"{url}/reply",
+                json={"item_id": "B1.1", "message": "ok", "changed_targets": ["bad\x00id"]},
+            ).status_code
+            == 400
+        )
+
+        # Reply without changed_targets, then same text WITH changed_targets -> NOT dropped as duplicate.
+        r1 = client.post(
+            f"{url}/reply",
+            json={"item_id": "B1.1", "message": "Added table"},
+        ).raise_for_status().json()["reply"]
+        assert r1["changed_targets"] == []
+        r2 = client.post(
+            f"{url}/reply",
+            json={
+                "item_id": "B1.1",
+                "message": "Added table",
+                "changed_targets": ["#budget-table", "budget-table", "data-spotter-id:chart-1", "   "],
+            },
+        ).raise_for_status().json()["reply"]
+        assert r2["duplicate"] is False
+        assert r2["changed_targets"] == ["budget-table", "data-spotter-id:chart-1"]
+
+        # Exact repeat with same normalized changed_targets IS deduplicated.
+        r3 = client.post(
+            f"{url}/reply",
+            json={
+                "item_id": "B1.1",
+                "message": "Added table",
+                "changed_targets": ["budget-table", "data-spotter-id:chart-1"],
+            },
+        ).raise_for_status().json()["reply"]
+        assert r3["duplicate"] is True
+        assert r3["id"] == r2["id"]
+
+        hist = client.get(f"{url}/history").raise_for_status().json()
+        assert len(hist["replies"]["B1.1"]) == 2
+        assert _bootstrap(client, sid)["itemReplies"]["B1.1"][1]["changed_targets"] == [
+            "budget-table",
+            "data-spotter-id:chart-1",
+        ]
+
+        # CLI `spotter reply --changed` and `spotter history` formatting.
+        def request(method, req_url, *, token, payload=None, timeout=None):
+            resp = client.request(
+                method, req_url, headers={"X-Spotter-Token": token}, json=payload
+            )
+            return resp.status_code, resp.json()
+
+        monkeypatch.setattr(
+            cli,
+            "_ensure_daemon",
+            lambda: {"host": "127.0.0.1", "port": 8077, "token": "test-token"},
+        )
+        monkeypatch.setattr(cli, "_http_json", request)
+
+        assert (
+            cli.main(
+                [
+                    "reply",
+                    str(artifact),
+                    "--to",
+                    "B1.1",
+                    "Updated",
+                    "--changed",
+                    "#sec-a",
+                    "--changed",
+                    "data-spotter-id:sec-b",
+                ]
+            )
+            == 0
+        )
+        assert "changed: #sec-a, #sec-b" in capsys.readouterr().out
+
+        assert cli.main(["history", str(artifact)]) == 0
+        hist_out = capsys.readouterr().out
+        assert "(changed: #sec-a, #sec-b)" in hist_out

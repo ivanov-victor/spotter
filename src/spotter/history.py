@@ -27,6 +27,22 @@ def _normalize_item_id(raw: str) -> str:
     return raw.strip().lstrip("#").upper()
 
 
+def _normalize_changed_targets(raw_targets: list[str] | None) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_targets or []:
+        text = str(raw).strip()
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+            raise ValueError("Changed target ID contains invalid control characters")
+        if text.startswith("#"):
+            text = text[1:].strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        result.append(text)
+    return result
+
+
 class History:
     def __init__(self, home: Path):
         ensure_private_home(home)
@@ -106,7 +122,8 @@ class History:
                     item_id TEXT NOT NULL,
                     status TEXT NOT NULL,
                     message TEXT NOT NULL,
-                    ts REAL NOT NULL
+                    ts REAL NOT NULL,
+                    changed_targets TEXT NOT NULL DEFAULT '[]'
                 );
                 CREATE INDEX IF NOT EXISTS item_replies_document
                     ON item_replies(path, session_id, item_id, id);
@@ -125,6 +142,11 @@ class History:
             if "daemon_id" not in columns:
                 db.execute(
                     "ALTER TABLE history ADD COLUMN daemon_id TEXT NOT NULL DEFAULT ''"
+                )
+            reply_columns = {row[1] for row in db.execute("PRAGMA table_info(item_replies)")}
+            if "changed_targets" not in reply_columns:
+                db.execute(
+                    "ALTER TABLE item_replies ADD COLUMN changed_targets TEXT NOT NULL DEFAULT '[]'"
                 )
 
     @contextmanager
@@ -352,11 +374,17 @@ class History:
         grouped: dict[str, list[dict]] = {}
         with self.connect() as db:
             rows = db.execute(
-                "SELECT id, history_id, batch_id, item_id, status, message, ts "
+                "SELECT id, history_id, batch_id, item_id, status, message, ts, changed_targets "
                 "FROM item_replies WHERE path=? AND session_id=? ORDER BY id",
                 (str(session.file_path), session.session_id),
             )
-            for row_id, history_id, batch_id, item_id, status, message, ts in rows:
+            for row_id, history_id, batch_id, item_id, status, message, ts, raw_targets in rows:
+                try:
+                    targets = json.loads(raw_targets or "[]")
+                    if not isinstance(targets, list):
+                        targets = []
+                except json.JSONDecodeError:
+                    targets = []
                 grouped.setdefault(item_id, []).append(
                     {
                         "id": row_id,
@@ -366,6 +394,7 @@ class History:
                         "status": status,
                         "message": message,
                         "ts": ts,
+                        "changed_targets": targets,
                     }
                 )
         return grouped
@@ -377,6 +406,7 @@ class History:
         item_id: str,
         message: str,
         status: str = "answered",
+        changed_targets: list[str] | None = None,
         now: float | None = None,
     ) -> dict:
         target_id = _normalize_item_id(item_id)
@@ -387,6 +417,7 @@ class History:
             raise ValueError("Reply message cannot be empty")
         if status not in ("answered", "needs_clarification"):
             raise ValueError(f"Unsupported reply status: {status}")
+        targets = _normalize_changed_targets(changed_targets)
 
         ts = time.time() if now is None else now
         key = (str(session.file_path), session.session_id)
@@ -406,28 +437,45 @@ class History:
                 raise ValueError(f"Item {target_id} belongs to a stale batch")
 
             prev = db.execute(
-                "SELECT id, history_id, batch_id, item_id, status, message, ts "
+                "SELECT id, history_id, batch_id, item_id, status, message, ts, changed_targets "
                 "FROM item_replies WHERE path=? AND session_id=? AND item_id=? "
                 "ORDER BY id DESC LIMIT 1",
                 (*key, target_id),
             ).fetchone()
-            if prev is not None and prev[4] == status and prev[5] == clean_message:
-                return {
-                    "id": prev[0],
-                    "history_id": prev[1],
-                    "batch_id": prev[2],
-                    "item_id": prev[3],
-                    "status": prev[4],
-                    "message": prev[5],
-                    "ts": prev[6],
-                    "duplicate": True,
-                }
+            if prev is not None:
+                try:
+                    prev_targets = json.loads(prev[7] or "[]")
+                    if not isinstance(prev_targets, list):
+                        prev_targets = []
+                except json.JSONDecodeError:
+                    prev_targets = []
+                if prev[4] == status and prev[5] == clean_message and prev_targets == targets:
+                    return {
+                        "id": prev[0],
+                        "history_id": prev[1],
+                        "batch_id": prev[2],
+                        "item_id": prev[3],
+                        "status": prev[4],
+                        "message": prev[5],
+                        "ts": prev[6],
+                        "changed_targets": prev_targets,
+                        "duplicate": True,
+                    }
 
             cursor = db.execute(
                 "INSERT INTO item_replies("
-                "path, session_id, history_id, batch_id, item_id, status, message, ts"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (*key, matched_history_id, matched_batch_id, target_id, status, clean_message, ts),
+                "path, session_id, history_id, batch_id, item_id, status, message, ts, changed_targets"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    *key,
+                    matched_history_id,
+                    matched_batch_id,
+                    target_id,
+                    status,
+                    clean_message,
+                    ts,
+                    json.dumps(targets, ensure_ascii=False),
+                ),
             )
             return {
                 "id": cursor.lastrowid,
@@ -437,6 +485,7 @@ class History:
                 "status": status,
                 "message": clean_message,
                 "ts": ts,
+                "changed_targets": targets,
                 "duplicate": False,
             }
 
