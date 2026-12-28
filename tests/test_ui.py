@@ -698,13 +698,15 @@ def test_reply_changed_target_links_jump_and_detect_removal(
     expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_have_count(1)
     spotter.poll(sid)
 
-    # Agent edits HTML directly adding a table inside a collapsed <details>.
+    # Agent edits HTML directly adding a table inside a collapsed <details>
+    # and a separate element with the same value in data-spotter-id.
     artifact.write_text(
         """<!doctype html><html><body>
         <section id="budget"><h2>Budget</h2><p>Add cost table below.</p>
           <details id="details-box"><summary>Cost details</summary>
             <table id="budget-table"><tr><td>Total</td><td>100</td></tr></table>
           </details>
+          <div data-spotter-id="budget-table">Summary note</div>
         </section>
         </body></html>""",
         encoding="utf-8",
@@ -712,20 +714,31 @@ def test_reply_changed_target_links_jump_and_detect_removal(
     frame = page.frame_locator("#artifact")
     expect(frame.locator("#details-box")).not_to_have_attribute("open", "")
 
-    spotter.reply(sid, "B1.1", "Added cost table.", changed_targets=["#budget-table"])
+    spotter.reply(
+        sid,
+        "B1.1",
+        "Added cost table.",
+        changed_targets=["budget-table", "data-spotter-id:budget-table"],
+    )
     btn = page.locator('.reply-target-btn[data-target-id="budget-table"]')
+    data_btn = page.locator('.reply-target-btn[data-target-id="data-spotter-id:budget-table"]')
     expect(btn).to_be_visible()
     expect(btn).to_have_text("#budget-table ↗")
+    expect(data_btn).to_be_visible()
+    expect(data_btn).to_have_text("data-spotter-id:budget-table ↗")
     btn.click()
     expect(frame.locator("#details-box")).to_have_attribute("open", "")
     expect(frame.locator("#budget-table")).to_be_visible()
 
-    # Reload persists changed target button from SQLite.
+    # Reload persists changed target buttons from SQLite.
     page.reload()
     expect(page.locator("#approveBtn")).to_be_enabled()
     expect(page.locator('.reply-target-btn[data-target-id="budget-table"]')).to_be_visible()
+    expect(
+        page.locator('.reply-target-btn[data-target-id="data-spotter-id:budget-table"]')
+    ).to_be_visible()
 
-    # Removing the linked block marks the button deleted and shows toast on click.
+    # Removing the linked blocks marks both buttons deleted and shows toast on click.
     artifact.write_text(
         '<!doctype html><html><body><section id="budget"><h2>Budget</h2></section></body></html>',
         encoding="utf-8",
@@ -734,5 +747,8 @@ def test_reply_changed_target_links_jump_and_detect_removal(
     expect(page.locator('.reply-target-btn[data-target-id="budget-table"]')).to_have_class(
         "reply-target-btn state-deleted"
     )
+    expect(
+        page.locator('.reply-target-btn[data-target-id="data-spotter-id:budget-table"]')
+    ).to_have_class("reply-target-btn state-deleted")
     page.locator('.reply-target-btn[data-target-id="budget-table"]').click()
     expect(page.locator("#toast")).to_contain_text("Original block was removed.")

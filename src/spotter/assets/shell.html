@@ -1342,7 +1342,7 @@
       function formatTargetIdLabel(targetId) {
         const clean = String(targetId || "");
         if (clean.startsWith("data-spotter-id:")) {
-          return "#" + clean.slice("data-spotter-id:".length);
+          return clean;
         }
         return "#" + clean;
       }

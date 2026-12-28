@@ -341,8 +341,8 @@ def test_reply_changed_targets_normalization_dedupe_cli_and_migration(
             )
             == 0
         )
-        assert "changed: #sec-a, #sec-b" in capsys.readouterr().out
+        assert "changed: #sec-a, data-spotter-id:sec-b" in capsys.readouterr().out
 
         assert cli.main(["history", str(artifact)]) == 0
         hist_out = capsys.readouterr().out
-        assert "(changed: #sec-a, #sec-b)" in hist_out
+        assert "(changed: #sec-a, data-spotter-id:sec-b)" in hist_out

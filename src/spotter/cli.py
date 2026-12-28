@@ -1164,6 +1164,13 @@ def _cmd_poll(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_changed_target(target_id: str) -> str:
+    clean = str(target_id or "")
+    if clean.startswith("data-spotter-id:"):
+        return clean
+    return f"#{clean}"
+
+
 def _cmd_history(args: argparse.Namespace) -> int:
     path = Path(args.file).expanduser().resolve(strict=False)
     info = _ensure_daemon()
@@ -1228,7 +1235,7 @@ def _cmd_history(args: argparse.Namespace) -> int:
                 print(item.get("comment", ""))
                 for rep in item_replies:
                     changed = [
-                        f"#{t.removeprefix('data-spotter-id:')}"
+                        _format_changed_target(t)
                         for t in (rep.get("changed_targets") or [])
                     ]
                     suffix = f" (changed: {', '.join(changed)})" if changed else ""
@@ -1291,9 +1298,7 @@ def _cmd_reply(args: argparse.Namespace) -> int:
         f"item_status: {reply.get('status', reply_status)}",
     ]
     if reply.get("changed_targets"):
-        labels = [
-            f"#{str(t).removeprefix('data-spotter-id:')}" for t in reply["changed_targets"]
-        ]
+        labels = [_format_changed_target(t) for t in reply["changed_targets"]]
         lines.append(f"changed: {', '.join(labels)}")
     if reply.get("duplicate"):
         lines.append("duplicate: true")

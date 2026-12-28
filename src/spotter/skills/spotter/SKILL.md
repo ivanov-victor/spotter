@@ -28,10 +28,10 @@ description: >-
    - `status: waiting` — the user is still reading. Call `spotter poll <path/to/file.html>` again.
    - `status: feedback` — inspect the `batch` / `batches` IDs (`B1`, `B2`), `General message`, and every item (`[B1.1]`, `[B1.2]`, ... with `Section`, `Quote`/`Text`, `Block ID`, `Selector`, `HTML`, `Comment`). Edit the `.html` file directly with your file-editing tools (the browser reloads automatically while preserving scroll): give any newly added section, table, or diagram a stable unique `id`, and check carefully so you do not insert duplicates. Reply to each item directly:
      ```bash
-     spotter reply <path/to/file.html> --to B1.1 "Added the cost table" --changed #budget-table
+     spotter reply <path/to/file.html> --to B1.1 "Added the cost table" --changed budget-table
      spotter reply <path/to/file.html> --to B1.2 "Question?" --clarify
      ```
-     Pass `--changed #<block_id>` (repeatable) whenever an edit creates or updates a specific block so the user can jump straight to it from the reply card. Use `spotter say <path/to/file.html> "Short status update"` only for progress messages — `say` and saving HTML do **not** close unanswered questions. Then call `spotter poll <path/to/file.html>` again.
+     Pass `--changed <block_id>` (repeatable, e.g. `budget-table` or `data-spotter-id:budget-table`; avoid an unquoted `#` in shell) whenever an edit creates or updates a specific block so the user can jump straight to it from the reply card. Use `spotter say <path/to/file.html> "Short status update"` only for progress messages — `say` and saving HTML do **not** close unanswered questions. Then call `spotter poll <path/to/file.html>` again.
    - `status: approved` — the user clicked **Approve**. Apply any final `Selected choices`, message, and annotations included, then finish the review loop (do not poll again unless asked).
    - `status: closed` — the user closed the review tab. Stop polling unless asked to reopen.
    - `status: superseded` — a newer `spotter poll` replaced this one; exit cleanly.
