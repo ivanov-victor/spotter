@@ -827,6 +827,7 @@ def _format_annotations_lines(annotations: list[dict[str, Any]]) -> list[str]:
         heading = (ann.get("heading") or "").strip()
         quote = (ann.get("quote") or "").strip()
         selector = (ann.get("selector") or "").strip()
+        target_id = (ann.get("target_id") or "").strip()
         html_snippet = (ann.get("html_snippet") or "").strip()
         comment = (ann.get("comment") or "").strip()
 
@@ -838,6 +839,8 @@ def _format_annotations_lines(annotations: list[dict[str, Any]]) -> list[str]:
         if quote:
             label = "Quote" if kind == "text" else "Text"
             lines.append(f'   {label}: "{quote}"')
+        if target_id:
+            lines.append(f"   Block ID: {target_id}")
         if selector:
             lines.append(f"   Selector: {selector}")
         if html_snippet:
@@ -1206,6 +1209,7 @@ def _cmd_history(args: argparse.Namespace) -> int:
                 item_kind = item.get("kind", "general")
                 heading = (item.get("heading") or "").strip()
                 quote = (item.get("quote") or "").strip()
+                target_id = (item.get("target_id") or "").strip()
                 selector = (item.get("selector") or "").strip()
                 html_snippet = (item.get("html_snippet") or "").strip()
                 label = f"[{item_id}] [{item_status}] [{item_kind}]"
@@ -1215,6 +1219,8 @@ def _cmd_history(args: argparse.Namespace) -> int:
                 if quote:
                     quote_label = "Quote" if item_kind == "text" else "Text"
                     print(f'{quote_label}: "{quote}"')
+                if target_id:
+                    print(f"Block ID: {target_id}")
                 if selector:
                     print(f"Selector: {selector}")
                 if html_snippet:

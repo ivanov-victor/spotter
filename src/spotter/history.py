@@ -215,6 +215,7 @@ class History:
                         "quote": ann_copy.get("quote", ""),
                         "heading": ann_copy.get("heading", ""),
                         "selector": ann_copy.get("selector", ""),
+                        "target_id": ann_copy.get("target_id", ""),
                         "html_snippet": ann_copy.get("html_snippet", ""),
                     }
                 )
