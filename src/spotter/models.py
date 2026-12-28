@@ -108,6 +108,7 @@ class ReplyRequest(BaseModel):
     item_id: str
     message: str
     status: Literal["answered", "needs_clarification"] = "answered"
+    changed_targets: list[str] = Field(default_factory=list)
 
 
 @dataclass(slots=True)

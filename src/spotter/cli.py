@@ -1164,6 +1164,13 @@ def _cmd_poll(args: argparse.Namespace) -> int:
     return 0
 
 
+def _format_changed_target(target_id: str) -> str:
+    clean = str(target_id or "")
+    if clean.startswith("data-spotter-id:"):
+        return clean
+    return f"#{clean}"
+
+
 def _cmd_history(args: argparse.Namespace) -> int:
     path = Path(args.file).expanduser().resolve(strict=False)
     info = _ensure_daemon()
@@ -1227,7 +1234,12 @@ def _cmd_history(args: argparse.Namespace) -> int:
                     print(f"HTML: {html_snippet}")
                 print(item.get("comment", ""))
                 for rep in item_replies:
-                    print(f"-> [{rep.get('status', 'answered')}] {rep.get('message', '')}")
+                    changed = [
+                        _format_changed_target(t)
+                        for t in (rep.get("changed_targets") or [])
+                    ]
+                    suffix = f" (changed: {', '.join(changed)})" if changed else ""
+                    print(f"-> [{rep.get('status', 'answered')}] {rep.get('message', '')}{suffix}")
             for line in _format_choices_lines(entry.get("choices", [])):
                 print(line)
             continue
@@ -1250,11 +1262,13 @@ def _cmd_reply(args: argparse.Namespace) -> int:
     info = _ensure_daemon()
     sid = _compute_session_id(file_path)
     reply_url = f"{_base_url(info)}/api/sessions/{sid}/reply"
-    payload = {
+    payload: dict[str, Any] = {
         "item_id": args.to,
         "message": args.message,
         "status": reply_status,
     }
+    if args.changed:
+        payload["changed_targets"] = args.changed
 
     status, data = _http_json(
         "POST",
@@ -1283,6 +1297,9 @@ def _cmd_reply(args: argparse.Namespace) -> int:
         f"item_id: {reply.get('item_id', args.to)}",
         f"item_status: {reply.get('status', reply_status)}",
     ]
+    if reply.get("changed_targets"):
+        labels = [_format_changed_target(t) for t in reply["changed_targets"]]
+        lines.append(f"changed: {', '.join(labels)}")
     if reply.get("duplicate"):
         lines.append("duplicate: true")
     print("\n".join(lines))
@@ -1472,6 +1489,13 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("answered", "needs_clarification"),
         default=None,
         help="Explicit item status (default: answered)",
+    )
+    reply_p.add_argument(
+        "--changed",
+        action="append",
+        default=[],
+        metavar="BLOCK_ID",
+        help="Link a created or updated HTML block ID to this reply (repeatable)",
     )
     reply_p.set_defaults(func=_cmd_reply)
 

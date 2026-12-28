@@ -1783,6 +1783,11 @@ def create_app(
             raise HTTPException(status_code=400, detail="Item ID cannot be empty")
         if not text:
             raise HTTPException(status_code=400, detail="Message cannot be empty")
+        for raw_target in req.changed_targets:
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_target):
+                raise HTTPException(
+                    status_code=400, detail="Changed target ID contains invalid control characters"
+                )
         async with session.history_lock:
             try:
                 reply = await run_history(
@@ -1791,6 +1796,7 @@ def create_app(
                     item_id=item_id,
                     message=text,
                     status=req.status,
+                    changed_targets=req.changed_targets,
                 )
             except LookupError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from exc

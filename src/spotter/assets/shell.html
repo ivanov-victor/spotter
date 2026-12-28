@@ -532,6 +532,36 @@
       color: #fca5a5;
     }
 
+    .reply-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 5px;
+    }
+
+    .reply-target-btn {
+      padding: 2px 7px;
+      border-radius: 5px;
+      border: 1px solid rgba(34, 197, 94, 0.35);
+      background: rgba(34, 197, 94, 0.14);
+      color: #86efac;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 10.5px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .reply-target-btn:hover {
+      background: rgba(34, 197, 94, 0.24);
+      border-color: #22c55e;
+    }
+
+    .reply-target-btn.state-deleted {
+      border-color: rgba(239, 68, 68, 0.4);
+      background: rgba(239, 68, 68, 0.14);
+      color: #fca5a5;
+    }
+
     .feed-item {
       flex: none;
       overflow-wrap: anywhere;
@@ -1021,6 +1051,7 @@
           sourceHidden: "The original fragment is hidden.",
           sourceUpdated: "Block text was updated.",
           sourceDeleted: "Original block was removed.",
+          showChanged: "Jump to updated block",
           badgeBlockUpdated: "updated",
           badgeBlockDeleted: "block removed",
           historyNote: "Note",
@@ -1082,6 +1113,7 @@
           sourceHidden: "Исходный фрагмент скрыт.",
           sourceUpdated: "Текст блока обновлён.",
           sourceDeleted: "Исходный блок удалён.",
+          showChanged: "Перейти к правке",
           badgeBlockUpdated: "обновлён",
           badgeBlockDeleted: "блок удалён",
           historyNote: "Заметка",
@@ -1307,6 +1339,14 @@
         return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       }
 
+      function formatTargetIdLabel(targetId) {
+        const clean = String(targetId || "");
+        if (clean.startsWith("data-spotter-id:")) {
+          return clean;
+        }
+        return "#" + clean;
+      }
+
       function syncTargetStates() {
         if (!iframePort) return;
         const targets = [];
@@ -1319,6 +1359,22 @@
                 selector: it.selector || "",
                 quote: it.quote || "",
                 kind: it.kind || "element"
+              });
+            }
+          }
+        }
+        const seenChanged = new Set();
+        for (const reps of Object.values(itemReplies)) {
+          for (const rep of reps || []) {
+            for (const tid of rep.changed_targets || []) {
+              if (!tid || seenChanged.has(tid)) continue;
+              seenChanged.add(tid);
+              targets.push({
+                item_id: "changed:" + tid,
+                target_id: tid,
+                selector: "",
+                quote: "",
+                kind: "element"
               });
             }
           }
@@ -1573,7 +1629,63 @@
                   reps.forEach((rep) => {
                     const repEl = document.createElement("div");
                     repEl.className = "item-reply status-" + (rep.status || "answered");
-                    repEl.textContent = "↳ " + rep.message;
+                    const repText = document.createElement("span");
+                    repText.textContent = "↳ " + rep.message;
+                    repEl.appendChild(repText);
+                    const changed = Array.isArray(rep.changed_targets) ? rep.changed_targets : [];
+                    if (changed.length > 0) {
+                      const links = document.createElement("div");
+                      links.className = "reply-links";
+                      changed.forEach((tid) => {
+                        const btn = document.createElement("button");
+                        btn.type = "button";
+                        btn.className = "reply-target-btn";
+                        if (targetStates["changed:" + tid] === "deleted") {
+                          btn.classList.add("state-deleted");
+                        }
+                        btn.dataset.targetId = tid;
+                        btn.title = t("showChanged");
+                        btn.textContent = formatTargetIdLabel(tid) + " ↗";
+                        const original = {
+                          target_id: tid,
+                          selector: "",
+                          quote: "",
+                          heading: "",
+                          html_snippet: "",
+                          kind: "element"
+                        };
+                        btn.addEventListener("mouseenter", () => {
+                          if (!iframePort) return;
+                          postToIframe({
+                            type: "spotter:highlight",
+                            selector: "",
+                            scrollIntoView: false,
+                            hover: true,
+                            original
+                          });
+                        });
+                        btn.addEventListener("mouseleave", () => {
+                          if (!iframePort) return;
+                          postToIframe({
+                            type: "spotter:highlight",
+                            selector: null,
+                            scrollIntoView: false,
+                            hover: true
+                          });
+                        });
+                        btn.addEventListener("click", () => {
+                          if (!iframePort) return showToast(t("sourceUnavailable"), true);
+                          postToIframe({
+                            type: "spotter:highlight",
+                            selector: "",
+                            scrollIntoView: true,
+                            original
+                          });
+                        });
+                        links.appendChild(btn);
+                      });
+                      repEl.appendChild(links);
+                    }
                     repList.appendChild(repEl);
                   });
                   wrap.appendChild(repList);
@@ -2304,6 +2416,9 @@
           list.push(reply);
           activityCollapsed = false;
           renderActivity();
+          if (Array.isArray(reply.changed_targets) && reply.changed_targets.length > 0) {
+            syncTargetStates();
+          }
         } catch (_) {}
       });
       es.addEventListener("history_stale", (ev) => {
