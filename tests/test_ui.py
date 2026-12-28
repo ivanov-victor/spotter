@@ -826,13 +826,18 @@ def test_keyboard_shortcuts_toggle_inspect_escape_and_submit(
     page.keyboard.press("Escape")
     expect(inspect_btn).not_to_have_class(active_re)
 
-    # Open popover inside the iframe, cancel it with Escape, then exit Inspect with Escape.
+    # Open popover inside the iframe, cancel it with Escape (keeping Inspect on),
+    # then exit Inspect with a second Escape.
     page.keyboard.press("i")
     expect(inspect_btn).to_have_class(active_re)
-    page.frame_locator("#artifact").locator("#p1").click()
-    page.wait_for_timeout(60)
+    frame = page.frame_locator("#artifact")
+    overlay_host = frame.locator('spotter-overlay[data-spotter-host="true"]')
+    frame.locator("#p1").click()
+    expect(overlay_host).to_be_focused()
     page.keyboard.type("Draft to cancel")
     page.keyboard.press("Escape")
+    expect(overlay_host).not_to_be_focused()
+    expect(inspect_btn).to_have_class(active_re)
     expect(page.locator("#draftsCount")).to_have_text("0")
 
     page.keyboard.press("Escape")
@@ -880,12 +885,15 @@ def test_blocked_script_csp_keeps_review_reply_changed_and_choices_working(
         """<!doctype html><html><body>
         <p id="script-status">blocked</p>
         <script>document.getElementById("script-status").textContent = "executed";</script>
-        <section id="plan"><p id="p1">Review item</p><div id="added-note">Added while JS blocked</div></section>
+        <section id="plan"><p id="p1">Review item</p></section>
         <label><input type="radio" name="opt" value="v1" data-spotter-choice data-spotter-question="Pick">Option 1</label>
+        <div style="height:1200px"></div>
+        <div id="added-note">Added while JS blocked</div>
         </body></html>""",
         encoding="utf-8",
     )
     expect(frame.locator("#added-note")).to_be_attached()
+    expect(frame.locator("#added-note")).not_to_be_in_viewport()
     expect(frame.locator("#script-status")).to_have_text("blocked")
 
     spotter.reply(sid, "B1.1", "Added note.", changed_targets=["added-note"])
@@ -893,11 +901,13 @@ def test_blocked_script_csp_keeps_review_reply_changed_and_choices_working(
     expect(btn).to_be_visible()
     expect(btn).to_have_text("#added-note ↗")
     btn.click()
+    expect(frame.locator("#added-note")).to_be_in_viewport()
     expect(page.locator("#toast")).not_to_contain_text("Could not verify")
     expect(page.locator("#toast")).not_to_contain_text("removed")
 
     frame.locator('input[name="opt"]').check()
     page.locator("#approveBtn").click()
+    expect(page.locator("#toast")).to_contain_text("approved")
     polled = spotter.poll(sid)
     assert polled["status"] == "approved"
     assert [c["label"] for c in polled["choices"]] == ["Option 1"]

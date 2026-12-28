@@ -607,6 +607,7 @@
       submitPopover();
     } else if (ev.key === "Escape") {
       ev.preventDefault();
+      ev.stopPropagation();
       closePopover();
     }
   });
