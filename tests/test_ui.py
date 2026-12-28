@@ -712,6 +712,7 @@ def test_reply_changed_target_links_jump_and_detect_removal(
         encoding="utf-8",
     )
     frame = page.frame_locator("#artifact")
+    expect(frame.locator("#details-box")).to_be_attached()
     expect(frame.locator("#details-box")).not_to_have_attribute("open", "")
 
     spotter.reply(
