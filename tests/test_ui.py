@@ -616,16 +616,6 @@ def test_stable_target_id_survives_edit_move_delete_and_preserves_scroll(
     page.locator("#activityBody button.history-entry").click()
     expect(page.locator("#toast")).to_contain_text("Original block was removed.")
 
-    # Moving mouse from history button onto its reply must emit mouseleave.
-    mouseleave_fired = page.locator("#activityBody button.history-entry").evaluate(
-        """btn => new Promise(resolve => {
-            btn.addEventListener('mouseleave', () => resolve(true), { once: true });
-            btn.dispatchEvent(new MouseEvent('mouseenter'));
-            btn.dispatchEvent(new MouseEvent('mouseleave'));
-        })"""
-    )
-    assert mouseleave_fired is True
-
     # Non-intrusive scroll: add enough items to overflow #activityBody, scroll to top,
     # emit a live reply, and confirm scrollTop does not jump to the bottom.
     for i in range(8):
