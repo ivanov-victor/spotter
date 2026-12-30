@@ -246,6 +246,30 @@ class History:
             record["items"] = items
             record["annotations"] = enriched_annotations
 
+            if record.get("kind") == "feedback" and record.get("choices"):
+                enriched_choices: list[dict] = []
+                for ch in record.get("choices") or []:
+                    item_id = f"{batch_id}.{item_idx}"
+                    item_idx += 1
+                    ch_copy = dict(ch)
+                    ch_copy["item_id"] = item_id
+                    ch_copy["batch_id"] = batch_id
+                    enriched_choices.append(ch_copy)
+                    items.append(
+                        {
+                            "item_id": item_id,
+                            "batch_id": batch_id,
+                            "kind": "choice",
+                            "comment": ch_copy.get("label", ""),
+                            "heading": ch_copy.get("question", ""),
+                            "value": ch_copy.get("value", ""),
+                            "group": ch_copy.get("group", ""),
+                            "target_id": ch_copy.get("target_id", ""),
+                        }
+                    )
+                record["choices"] = enriched_choices
+                record["items"] = items
+
             cursor = db.execute(
                 "INSERT INTO history(path, session_id, payload, pending, daemon_id) "
                 "VALUES (?, ?, ?, ?, ?)",
@@ -330,7 +354,7 @@ class History:
                             revision=entry.get("revision"),
                             general_message=entry.get("general_message", ""),
                             annotations=entry.get("annotations", []),
-                            choices=[],
+                            choices=entry.get("choices", []),
                             ts=entry.get("ts", 0.0),
                             batch_id=entry.get("batch_id"),
                             items=entry.get("items", []),

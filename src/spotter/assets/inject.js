@@ -657,6 +657,37 @@
     if (ev.defaultPrevented || ev.composedPath().includes(host) || pickerEnabled || ev.altKey || pendingDraft) {
       return;
     }
+    const commitBtn = ev.target && ev.target.closest ? ev.target.closest("[data-spotter-commit]") : null;
+    if (commitBtn) {
+      ev.preventDefault();
+      const scopeInputs = resolveCommitScopeInputs(commitBtn);
+      const selectedInputs = scopeInputs.filter((inp) => inp.checked && interactedInputs.has(inp));
+      if (selectedInputs.length === 0) {
+        postToShell({ type: "spotter:commit_empty" });
+        return;
+      }
+      const allInputs = getChoiceInputs();
+      const targetAnchor = commitBtn.closest("[data-spotter-question], form, fieldset, section") || commitBtn;
+      const target_id = extractTargetId(targetAnchor);
+      const committed = selectedInputs.map((inp) => {
+        const idx = allInputs.indexOf(inp);
+        const question = extractChoiceQuestion(inp);
+        const label = extractChoiceLabel(inp);
+        return {
+          key: buildChoiceKey(inp, idx, question, label),
+          kind: inp.type,
+          inputId: inp.id || "",
+          formId: formId(inp),
+          group: inp.name || "",
+          question,
+          label,
+          value: inp.value || "",
+          target_id
+        };
+      });
+      postToShell({ type: "spotter:commit_choices", choices: committed });
+      return;
+    }
     const link = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
     if (!link || link.hasAttribute("download")) return;
     const rawHref = (link.getAttribute("href") || "").trim();
@@ -677,6 +708,17 @@
       }
     } catch (_) {}
   }, false);
+
+  document.addEventListener("submit", (ev) => {
+    const form = ev.target;
+    const submitter = ev.submitter || null;
+    if (
+      (submitter && submitter.hasAttribute && submitter.hasAttribute("data-spotter-commit")) ||
+      (form && form.querySelector && form.querySelector("[data-spotter-commit]"))
+    ) {
+      ev.preventDefault();
+    }
+  }, true);
 
   let cspScriptViolations = 0;
   document.addEventListener("securitypolicyviolation", (ev) => {
@@ -830,6 +872,12 @@
     } else if (msg.type === "spotter:uncheck_choice" && msg.choice && typeof msg.choice === "object") {
       const inputs = getChoiceInputs();
       uncheckChoiceTargets(inputs, msg.choice);
+      emitChoices(null, { synced: true });
+    } else if (msg.type === "spotter:clear_choices" && Array.isArray(msg.choices)) {
+      const inputs = getChoiceInputs();
+      for (const c of msg.choices) {
+        uncheckChoiceTargets(inputs, c);
+      }
       emitChoices(null, { synced: true });
     } else if (msg.type === "spotter:restore_choices" && Array.isArray(msg.choices)) {
       const inputs = getChoiceInputs();
@@ -1029,17 +1077,60 @@
     return "item:" + input.type + ":" + group + ":" + idx + ":" + label;
   }
 
+  function resolveCommitScopeInputs(btn) {
+    if (!btn) return [];
+    const group = (btn.getAttribute("data-spotter-commit") || "").trim();
+    const allInputs = getChoiceInputs();
+    if (group) {
+      const ownerForm = btn.form || btn.closest("form");
+      const candidates = ownerForm ? allInputs.filter((inp) => inp.form === ownerForm) : allInputs;
+      const byName = candidates.filter((inp) => inp.name === group);
+      if (byName.length > 0) return byName;
+      let scopeEl = null;
+      try {
+        scopeEl = document.querySelector('[data-spotter-commit-scope="' + CSS.escape(group) + '"]');
+        if (!scopeEl) {
+          scopeEl = document.getElementById(group);
+        }
+      } catch (_) {
+        scopeEl = null;
+      }
+      if (scopeEl) {
+        return allInputs.filter((inp) => scopeEl.contains(inp));
+      }
+      return [];
+    }
+    const container = btn.closest("form, fieldset, [data-spotter-question], section");
+    return container ? allInputs.filter((inp) => container.contains(inp)) : [];
+  }
+
+  function isInCommitScope(input) {
+    const buttons = document.querySelectorAll("[data-spotter-commit]");
+    for (const btn of buttons) {
+      if (resolveCommitScopeInputs(btn).includes(input)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function clearInitialDefaultChoices() {
+    const inputs = getChoiceInputs();
+    for (const input of inputs) {
+      if (isExplicitSpotterChoice(input) && input.checked && !interactedInputs.has(input)) {
+        input.checked = false;
+      }
+    }
+  }
+
   function collectChoices() {
     const inputs = getChoiceInputs();
     const out = [];
     for (let i = 0; i < inputs.length; i += 1) {
       const input = inputs[i];
       if (!input.checked) continue;
-      const shouldInclude =
-        isExplicitSpotterChoice(input) ||
-        interactedInputs.has(input) ||
-        Boolean(input.name && interactedGroups.has(groupKey(input)));
-      if (!shouldInclude) continue;
+      if (!interactedInputs.has(input)) continue;
+      if (isInCommitScope(input)) continue;
 
       const group = input.name || "";
       const question = extractChoiceQuestion(input);
@@ -1105,12 +1196,15 @@
     if (target.name) {
       interactedGroups.add(groupKey(target));
     }
-    emitChoices(target);
+    if (!isInCommitScope(target)) {
+      emitChoices(target);
+    }
   }, true);
 
   applyLang();
   function notifyReady() {
     document.documentElement.appendChild(host);
+    clearInitialDefaultChoices();
     postToShell({ type: "spotter:ready", revision: "__SPOTTER_REVISION__" });
     emitChoices(null);
   }

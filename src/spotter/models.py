@@ -63,6 +63,7 @@ class ChoiceItem(BaseModel):
     group: str = ""
     form_id: str = ""
     kind: Literal["radio", "checkbox", ""] = ""
+    target_id: str = ""
 
     @field_validator("label")
     @classmethod
@@ -85,6 +86,7 @@ class FeedbackRequest(BaseModel):
     general_message: str = ""
     revision: str | None = None
     annotations: list[AnnotationItem] = Field(default_factory=list)
+    choices: list[ChoiceItem] = Field(default_factory=list)
 
 
 class ApproveRequest(BaseModel):

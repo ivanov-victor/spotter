@@ -921,3 +921,117 @@ def test_blocked_script_csp_keeps_review_reply_changed_and_choices_working(
     polled = spotter.poll(sid)
     assert polled["status"] == "approved"
     assert [c["label"] for c in polled["choices"]] == ["Option 1"]
+
+
+def test_prechecked_choices_cleared_approve_count_and_clear_all(
+    page: Page, start_spotter: Callable[..., SpotterServer]
+) -> None:
+    spotter = start_spotter(watch_interval=0.1)
+    html_template = """<!doctype html><html><body>
+        <h1>{title}</h1>
+        <label><input type="checkbox" name="feat" value="a" checked data-spotter-choice data-spotter-question="Features" data-spotter-label="Feat A"> Feat A</label>
+        <label><input type="checkbox" name="feat" value="b" data-spotter-choice data-spotter-question="Features" data-spotter-label="Feat B"> Feat B</label>
+        <label><input type="radio" name="plan" value="pro" checked data-spotter-choice data-spotter-question="Plan" data-spotter-label="Pro"> Pro</label>
+        </body></html>"""
+    artifact, sid, url = spotter.open_artifact(html_template.format(title="Clean Start V1"))
+    _open_review(page, url)
+
+    frame = page.frame_locator("#artifact")
+    expect(frame.locator('input[value="a"]')).not_to_be_checked()
+    expect(frame.locator('input[value="pro"]')).not_to_be_checked()
+    expect(page.locator("#choicesCount")).to_have_text("0")
+    expect(page.locator("#approveBtn")).to_have_text("Approve")
+    expect(page.locator("#clearChoicesBtn")).to_be_hidden()
+
+    frame.locator('input[value="a"]').check()
+    frame.locator('input[value="b"]').check()
+    expect(page.locator("#choicesCount")).to_have_text("2")
+    expect(page.locator("#approveBtn")).to_have_text("Approve (2 choices)")
+    expect(page.locator("#clearChoicesBtn")).to_be_visible()
+
+    page.locator("#clearChoicesBtn").click()
+    expect(frame.locator('input[value="a"]')).not_to_be_checked()
+    expect(frame.locator('input[value="b"]')).not_to_be_checked()
+    expect(page.locator("#choicesCount")).to_have_text("0")
+    expect(page.locator("#approveBtn")).to_have_text("Approve")
+    expect(page.locator("#clearChoicesBtn")).to_be_hidden()
+
+    # Explicit user selection persists across artifact reload (not wiped by clearInitialDefaultChoices).
+    frame.locator('input[value="b"]').check()
+    expect(page.locator("#approveBtn")).to_have_text("Approve (1 choice)")
+    artifact.write_text(html_template.format(title="Clean Start V2"), encoding="utf-8")
+    expect(frame.locator("h1")).to_have_text("Clean Start V2")
+    expect(frame.locator('input[value="a"]')).not_to_be_checked()
+    expect(frame.locator('input[value="b"]')).to_be_checked()
+    expect(page.locator("#choicesCount")).to_have_text("1")
+    expect(page.locator("#approveBtn")).to_have_text("Approve (1 choice)")
+
+    page.locator("#approveBtn").click()
+    expect(page.locator("#toast")).to_contain_text("approved")
+    polled = spotter.poll(sid)
+    assert polled["status"] == "approved"
+    assert [c["label"] for c in polled["choices"]] == ["Feat B"]
+
+
+def test_data_spotter_commit_sends_single_group_as_feedback_without_ending_review(
+    page: Page, start_spotter: Callable[..., SpotterServer]
+) -> None:
+    spotter = start_spotter(watch_interval=0.1)
+    _, sid, url = spotter.open_artifact(
+        """<!doctype html><html><body>
+        <section id="step1">
+          <h2>Step 1</h2>
+          <label><input type="radio" name="step1" value="opt1a" data-spotter-choice data-spotter-question="Step 1" data-spotter-label="Option 1A"> Option 1A</label>
+          <label><input type="radio" name="step1" value="opt1b" data-spotter-choice data-spotter-question="Step 1" data-spotter-label="Option 1B"> Option 1B</label>
+          <button type="button" data-spotter-commit="step1">Commit Step 1</button>
+        </section>
+        <section id="step2">
+          <h2>Step 2</h2>
+          <label><input type="checkbox" name="step2" value="opt2a" checked data-spotter-choice data-spotter-question="Step 2" data-spotter-label="Option 2A"> Option 2A</label>
+          <button type="button" data-spotter-commit="step2">Commit Step 2</button>
+        </section>
+        </body></html>"""
+    )
+    _open_review(page, url)
+
+    frame = page.frame_locator("#artifact")
+    # Pre-checked default inside step2 is cleared on initial load.
+    expect(frame.locator('input[value="opt2a"]')).not_to_be_checked()
+
+    # Clicking commit with nothing selected warns and sends nothing.
+    frame.locator('button[data-spotter-commit="step1"]').click()
+    expect(page.locator("#toast")).to_contain_text("Select at least one option first.")
+    assert spotter.poll(sid)["status"] == "waiting"
+
+    # Selecting inside commit scopes stays local — does not enter #choicesSection or Approve label.
+    frame.locator('input[value="opt1b"]').check()
+    frame.locator('input[value="opt2a"]').check()
+    expect(page.locator("#choicesCount")).to_have_text("0")
+    expect(page.locator("#approveBtn")).to_have_text("Approve")
+
+    # Commit Step 1 only -> arrives as status: feedback (B1.1), review loop stays open.
+    frame.locator('button[data-spotter-commit="step1"]').click()
+    expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_contain_text("Option 1B")
+    expect(frame.locator('input[value="opt1b"]')).not_to_be_checked()
+    expect(frame.locator('input[value="opt2a"]')).to_be_checked()
+
+    polled1 = spotter.poll(sid)
+    assert polled1["status"] == "feedback"
+    assert [c["label"] for c in polled1["choices"]] == ["Option 1B"]
+    assert polled1["choices"][0]["item_id"] == "B1.1"
+    assert polled1["choices"][0]["target_id"] == "step1"
+
+    spotter.reply(sid, "B1.1", "Applied step 1.", changed_targets=["step1"])
+    expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_contain_text(
+        "Applied step 1."
+    )
+
+    # Commit Step 2 afterwards -> arrives as feedback B2.1.
+    frame.locator('button[data-spotter-commit="step2"]').click()
+    expect(page.locator('.history-item-wrap[data-item-id="B2.1"]')).to_contain_text("Option 2A")
+    polled2 = spotter.poll(sid)
+    assert polled2["status"] == "feedback"
+    assert [c["label"] for c in polled2["choices"]] == ["Option 2A"]
+    assert polled2["choices"][0]["item_id"] == "B2.1"
+    assert polled2["choices"][0]["target_id"] == "step2"
+

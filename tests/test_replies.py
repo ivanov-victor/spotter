@@ -148,6 +148,80 @@ def test_reply_validation_dedupe_stale_and_clear_counter(tmp_path: Path) -> None
         assert b3["items"][0]["item_id"] == "B3.1"
 
 
+def test_feedback_committed_choices_assign_item_ids_and_support_replies(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    with session_client(tmp_path) as (client, artifact, _sid, url):
+        resp = client.post(
+            f"{url}/feedback",
+            json={
+                "general_message": "",
+                "annotations": [],
+                "choices": [
+                    {
+                        "kind": "checkbox",
+                        "group": "step1",
+                        "question": "Step 1",
+                        "label": "R-03 Rollback",
+                        "value": "r03",
+                        "target_id": "h",
+                    },
+                    {
+                        "kind": "radio",
+                        "group": "mode",
+                        "question": "Mode",
+                        "label": "Strict",
+                        "value": "strict",
+                    },
+                ],
+            },
+        ).raise_for_status()
+        batch = resp.json()["batch"]
+        assert batch["batch_id"] == "B1"
+        assert [i["item_id"] for i in batch["items"]] == ["B1.1", "B1.2"]
+        assert [i["kind"] for i in batch["items"]] == ["choice", "choice"]
+        assert [c["item_id"] for c in batch["choices"]] == ["B1.1", "B1.2"]
+
+        polled = client.get(f"{url}/poll?timeout=0.01").raise_for_status().json()
+        assert polled["status"] == "feedback"
+        assert [c["label"] for c in polled["choices"]] == ["R-03 Rollback", "Strict"]
+        formatted = cli._format_poll_output(polled, artifact)
+        assert "[B1.1]" in formatted
+        assert "R-03 Rollback" in formatted
+        assert "[B1.2]" in formatted
+
+        reply = client.post(
+            f"{url}/reply",
+            json={"item_id": "B1.1", "message": "Applied R-03", "changed_targets": ["h"]},
+        ).raise_for_status().json()["reply"]
+        assert reply["status"] == "answered"
+        assert reply["item_id"] == "B1.1"
+
+        def request(method, req_url, *, token, payload=None, timeout=None):
+            r = client.request(
+                method, req_url, headers={"X-Spotter-Token": token}, json=payload
+            )
+            return r.status_code, r.json()
+
+        monkeypatch.setattr(
+            cli,
+            "_ensure_daemon",
+            lambda: {"host": "127.0.0.1", "port": 8077, "token": "test-token"},
+        )
+        monkeypatch.setattr(cli, "_http_json", request)
+        assert cli.main(["history", str(artifact)]) == 0
+        history_out = capsys.readouterr().out
+        assert history_out.count("R-03 Rollback") == 1
+        assert "Applied R-03" in history_out
+        assert "Selected choices" not in history_out
+
+        # Ensure approving after committed feedback works normally.
+        client.post(f"{url}/approve", json={"choices": [{"label": "Done"}]}).raise_for_status()
+        approved = client.get(f"{url}/poll?timeout=0.01").raise_for_status().json()
+        assert approved["status"] == "approved"
+        assert [c["label"] for c in approved["choices"]] == ["Done"]
+
+
 def test_cli_reply_and_history_formatting(tmp_path: Path, monkeypatch, capsys) -> None:
     artifact = tmp_path / "doc.html"
     artifact.write_text("<p>Hello</p>", encoding="utf-8")
