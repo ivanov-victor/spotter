@@ -715,12 +715,8 @@
   }, false);
 
   document.addEventListener("submit", (ev) => {
-    const form = ev.target;
     const submitter = ev.submitter || null;
-    if (
-      (submitter && submitter.hasAttribute && submitter.hasAttribute("data-spotter-commit")) ||
-      (form && form.querySelector && form.querySelector("[data-spotter-commit]"))
-    ) {
+    if (submitter && submitter.closest && submitter.closest("[data-spotter-commit]")) {
       ev.preventDefault();
     }
   }, true);
@@ -1218,6 +1214,8 @@
     }
     if (!isInCommitScope(target)) {
       emitChoices(target);
+    } else {
+      emitChoices(null, { synced: true });
     }
   }, true);
 

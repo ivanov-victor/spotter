@@ -1155,3 +1155,130 @@ def test_commit_radio_exact_uncheck_fifo_queue_and_fail_closed_unbound_scope(
     ]
 
 
+def test_round2_review_fixes_radio_resubmit_sync_reload_toast_and_form_submit(
+    page: Page, start_spotter: Callable[..., SpotterServer]
+) -> None:
+    spotter = start_spotter(watch_interval=30.0)
+    _, sid, url = spotter.open_artifact(
+        """<!doctype html><html><body>
+        <section id="resub">
+          <label><input type="radio" name="resub" value="a" data-spotter-choice data-spotter-question="Resub" data-spotter-label="Radio A"> Radio A</label>
+          <label><input type="radio" name="resub" value="b" data-spotter-choice data-spotter-question="Resub" data-spotter-label="Radio B"> Radio B</label>
+          <button type="button" data-spotter-commit="resub">Send Resub</button>
+        </section>
+
+        <div id="mixed">
+          <label><input type="radio" name="shared" value="ext" data-spotter-choice data-spotter-question="Shared" data-spotter-label="External Opt"> External Opt</label>
+          <div data-spotter-commit-scope="inner_shared">
+            <label><input type="radio" name="shared" value="int" data-spotter-choice data-spotter-question="Shared" data-spotter-label="Internal Opt"> Internal Opt</label>
+            <button type="button" data-spotter-commit="inner_shared">Send Inner</button>
+          </div>
+        </div>
+
+        <section id="drop1">
+          <label><input type="checkbox" name="drop1" value="1" data-spotter-choice data-spotter-question="Drop Q1" data-spotter-label="Drop One"> Drop One</label>
+          <button type="button" data-spotter-commit="drop1">Send Drop 1</button>
+        </section>
+        <section id="drop2">
+          <label><input type="checkbox" name="drop2" value="2" data-spotter-choice data-spotter-question="Drop Q2" data-spotter-label="Drop Two"> Drop Two</label>
+          <button type="button" data-spotter-commit="drop2">Send Drop 2</button>
+        </section>
+
+        <form id="calc-form">
+          <input type="radio" name="calc-form" value="x" data-spotter-choice data-spotter-question="Calc" data-spotter-label="Option X">
+          <button type="submit" id="calc-btn">Calc</button>
+          <button type="button" data-spotter-commit="calc-form">Commit Calc</button>
+          <span id="calc-out">idle</span>
+        </form>
+        <script>
+          document.getElementById("calc-form").addEventListener("submit", (e) => {
+            e.preventDefault();
+            document.getElementById("calc-out").textContent = "computed";
+          });
+        </script>
+        </body></html>"""
+    )
+    _open_review(page, url)
+    frame = page.frame_locator("#artifact")
+
+    # I-02: Clicking a commit-scoped radio that unchecks an outside radio sharing the same name
+    # silently clears the outside selection from sidebar Selected & Approve count.
+    frame.locator('input[value="ext"]').check()
+    expect(page.locator("#choicesCount")).to_have_text("1")
+    expect(page.locator("#approveBtn")).to_have_text("Approve (1 choice)")
+    frame.locator('input[value="int"]').check()
+    expect(frame.locator('input[value="ext"]')).not_to_be_checked()
+    expect(page.locator("#choicesCount")).to_have_text("0")
+    expect(page.locator("#approveBtn")).to_have_text("Approve")
+
+    # I-04: Unrelated submitter inside the same <form> is NOT default-prevented by inject.js,
+    # whereas a submit event with a [data-spotter-commit] submitter IS prevented.
+    # (The iframe sandbox intentionally omits allow-forms, so test SubmitEvent propagation directly.)
+    page.locator("#jsToggleBtn").click()
+    expect(page.locator("#jsToggleBtn")).to_have_class("js-on")
+    expect(page.locator("#approveBtn")).to_be_enabled()
+    calc_prevented = frame.locator("body").evaluate(
+        """() => {
+            const form = document.getElementById("calc-form");
+            const calcBtn = document.getElementById("calc-btn");
+            const ev = new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter: calcBtn });
+            form.dispatchEvent(ev);
+            return ev.defaultPrevented;
+        }"""
+    )
+    expect(frame.locator("#calc-out")).to_have_text("computed")
+    assert calc_prevented is True  # page handler called e.preventDefault() and ran!
+
+    commit_blocked_by_inject = frame.locator("body").evaluate(
+        """() => {
+            let pageSawSubmit = false;
+            const form = document.getElementById("calc-form");
+            const listener = (e) => { if (!e.defaultPrevented) pageSawSubmit = true; };
+            form.addEventListener("submit", listener, { once: true });
+            const commitBtn = form.querySelector("[data-spotter-commit]");
+            const ev = new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter: commitBtn });
+            form.dispatchEvent(ev);
+            return { defaultPrevented: ev.defaultPrevented, pageSawSubmit };
+        }"""
+    )
+    assert commit_blocked_by_inject == {"defaultPrevented": True, "pageSawSubmit": False}
+    expect(page.locator("#activityCount")).to_have_text("0")
+    assert spotter.poll(sid)["status"] == "waiting"
+
+    # Delay feedback POST briefly so A -> B resubmission and reload drop are deterministic.
+    delayed = {"n": 0}
+
+    def _delay_feedback(route) -> None:
+        if route.request.method == "POST":
+            delayed["n"] += 1
+            if delayed["n"] in (1, 3):
+                page.wait_for_timeout(300)
+        route.continue_()
+
+    page.route("**/api/sessions/*/feedback", _delay_feedback)
+
+    # I-01: Sending Radio A, switching to Radio B and sending B while A is in flight sends BOTH.
+    frame.locator('input[value="a"]').check()
+    frame.locator('button[data-spotter-commit="resub"]').click()
+    frame.locator('input[value="b"]').check()
+    frame.locator('button[data-spotter-commit="resub"]').click()
+    expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_contain_text("Radio A")
+    expect(page.locator('.history-item-wrap[data-item-id="B2.1"]')).to_contain_text("Radio B")
+    polled = spotter.poll(sid)
+    assert polled["status"] == "feedback"
+    # _merge_choices keeps the latest selection (Radio B) for the same radio group.
+    assert [(c["item_id"], c["label"]) for c in polled["choices"]] == [
+        ("B2.1", "Radio B"),
+    ]
+
+    # I-03: Reloading while Drop Two is still queued warns with the specific dropped item label.
+    frame.locator('input[value="1"]').check()
+    frame.locator('input[value="2"]').check()
+    frame.locator('button[data-spotter-commit="drop1"]').click()
+    frame.locator('button[data-spotter-commit="drop2"]').click()
+    page.locator("#reloadBtn").click()
+    expect(page.locator("#toast")).to_contain_text("Not sent (1)")
+    expect(page.locator("#toast")).to_contain_text("Drop Q2 — Drop Two")
+
+
+

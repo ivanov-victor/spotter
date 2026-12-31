@@ -1091,6 +1091,7 @@
           choiceCommittedToast: "Selection sent to agent.",
           commitEmptyToast: "Select at least one option first.",
           commitUnboundToast: "Button is not bound to a choice group (use <form> or data-spotter-commit-scope).",
+          commitQueueDropped: "File changed. Not sent ({n}): {items}. Review the updated page and send again.",
           jsNone: "JS: none",
           jsNoneTip: "This HTML artifact contains no scripts.",
           jsBlocked: "⚠ JS blocked ({n}) · Allow",
@@ -1158,6 +1159,7 @@
           choiceCommittedToast: "Выбор отправлен агенту.",
           commitEmptyToast: "Сначала выберите хотя бы один вариант.",
           commitUnboundToast: "Кнопка не привязана к группе (нужен <form> или data-spotter-commit-scope).",
+          commitQueueDropped: "Файл изменился. Не отправлены ({n}): {items}. Проверьте обновлённую страницу и отправьте ещё раз.",
           jsNone: "JS: нет",
           jsNoneTip: "В этом HTML-файле нет скриптов.",
           jsBlocked: "⚠ JS блок ({n}) · Вкл",
@@ -1203,6 +1205,8 @@
       const commitQueue = [];
       let commitDraining = false;
       let inFlightCommitSig = null;
+      let inFlightCommitEntry = null;
+      let lastDroppedCommitEntries = [];
       const rawBasePath = boot.rawBasePath || ("/raw/" + boot.sessionId + "/");
 
       function choicesMatch(a, b) {
@@ -2052,8 +2056,37 @@
         postToIframe({ type: "spotter:set_picker", enabled: pickerEnabled });
       }
 
+      function formatDroppedCommitToast(entries) {
+        const labels = [];
+        const seen = new Set();
+        for (const entry of entries || []) {
+          for (const c of entry.choices || []) {
+            if (!c || !c.label) continue;
+            const text = c.question ? (c.question + " — " + c.label) : c.label;
+            const dedupeKey = (entry.sig || "") + "::" + text;
+            if (seen.has(dedupeKey)) continue;
+            seen.add(dedupeKey);
+            labels.push(text);
+          }
+        }
+        if (labels.length === 0) return "";
+        const preview = labels.slice(0, 3).join(", ") + (labels.length > 3 ? ", …" : "");
+        return t("commitQueueDropped")
+          .replace("{n}", String(labels.length))
+          .replace("{items}", preview);
+      }
+
       function reloadIframe() {
-        commitQueue.length = 0;
+        const droppedEntries = commitQueue.splice(0);
+        if (droppedEntries.length > 0) {
+          lastDroppedCommitEntries = droppedEntries.slice();
+          const dropMsg = formatDroppedCommitToast(droppedEntries);
+          if (dropMsg) {
+            showToast(dropMsg, true);
+          }
+        } else {
+          lastDroppedCommitEntries = [];
+        }
         if (!awaitingChoicesRestore) {
           const active = getActiveChoices();
           const combinedUnchecked = uncheckedChoices.concat(approvedUncheckedChoices);
@@ -2166,7 +2199,14 @@
       }
 
       function commitSignature(choices, revision) {
-        return (revision || "") + ":" + choices.map((c) => c.key || "").sort().join("|");
+        return (
+          (revision || "") +
+          ":" +
+          choices
+            .map((c) => [c.key || "", c.inputId || "", c.value || "", c.label || ""].join("\u0000"))
+            .sort()
+            .join("|")
+        );
       }
 
       async function drainCommitQueue() {
@@ -2180,11 +2220,14 @@
           while (commitQueue.length > 0) {
             const entry = commitQueue.shift();
             if (!displayedRevision || entry.revision !== displayedRevision || awaitingChoicesRestore) {
-              commitQueue.length = 0;
-              showToast(t("staleFeedback"), true);
+              const dropped = [entry].concat(commitQueue.splice(0));
+              const dropMsg = formatDroppedCommitToast(dropped) || t("staleFeedback");
+              showToast(dropMsg, true);
               break;
             }
             inFlightCommitSig = entry.sig;
+            inFlightCommitEntry = entry;
+            lastDroppedCommitEntries = [];
             const payload = {
               revision: entry.revision,
               general_message: "",
@@ -2209,17 +2252,26 @@
               recordSubmittedBatch(res.batch);
               syncTargetStates();
               renderActivity({ scrollToBottom: true });
-              showToast(t("choiceCommittedToast"), false);
+              if (lastDroppedCommitEntries.length === 0) {
+                showToast(t("choiceCommittedToast"), false);
+              }
             } catch (err) {
-              commitQueue.length = 0;
-              showToast(String(err), true);
+              const rest = commitQueue.splice(0);
+              const dropped = [entry].concat(lastDroppedCommitEntries, rest);
+              const dropMsg = lastDroppedCommitEntries.length > 0 || rest.length > 0
+                ? formatDroppedCommitToast(dropped)
+                : "";
+              lastDroppedCommitEntries = [];
+              showToast(dropMsg || String(err), true);
               break;
             }
             inFlightCommitSig = null;
+            inFlightCommitEntry = null;
           }
         } finally {
           commitDraining = false;
           inFlightCommitSig = null;
+          inFlightCommitEntry = null;
           sendBtn.disabled = false;
           approveBtn.disabled = !displayedRevision || awaitingChoicesRestore;
         }

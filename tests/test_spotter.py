@@ -887,6 +887,8 @@ def test_frontend_assets_contain_choice_and_selector_fixes() -> None:
     assert "commitQueue" in shell_html
     assert "spotter:commit_unbound" in inject_js
     assert "spotter:commit_unbound" in shell_html
+    assert "commitQueueDropped" in shell_html
+    assert 'submitter.closest("[data-spotter-commit]")' in inject_js
     assert "spotter:clear_choices" in inject_js
     assert "spotter:clear_choices" in shell_html
     assert "clearChoicesBtn" in shell_html
