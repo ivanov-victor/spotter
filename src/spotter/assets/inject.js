@@ -659,9 +659,14 @@
     }
     const commitBtn = ev.target && ev.target.closest ? ev.target.closest("[data-spotter-commit]") : null;
     if (commitBtn) {
+      if (!ev.isTrusted) return;
       ev.preventDefault();
-      const scopeInputs = resolveCommitScopeInputs(commitBtn);
-      const selectedInputs = scopeInputs.filter((inp) => inp.checked && interactedInputs.has(inp));
+      const scope = resolveCommitScope(commitBtn);
+      if (!scope.bound) {
+        postToShell({ type: "spotter:commit_unbound" });
+        return;
+      }
+      const selectedInputs = scope.inputs.filter((inp) => inp.checked && interactedInputs.has(inp));
       if (selectedInputs.length === 0) {
         postToShell({ type: "spotter:commit_empty" });
         return;
@@ -875,8 +880,9 @@
       emitChoices(null, { synced: true });
     } else if (msg.type === "spotter:clear_choices" && Array.isArray(msg.choices)) {
       const inputs = getChoiceInputs();
+      const opts = { exactOnly: Boolean(msg.exactOnly) };
       for (const c of msg.choices) {
-        uncheckChoiceTargets(inputs, c);
+        uncheckChoiceTargets(inputs, c, opts);
       }
       emitChoices(null, { synced: true });
     } else if (msg.type === "spotter:restore_choices" && Array.isArray(msg.choices)) {
@@ -1001,9 +1007,9 @@
     return input.name || "";
   }
 
-  function uncheckChoiceTargets(inputs, saved) {
+  function uncheckChoiceTargets(inputs, saved, opts) {
     if (!saved || typeof saved !== "object") return;
-    if (saved.kind === "radio" && saved.group) {
+    if (!(opts && opts.exactOnly) && saved.kind === "radio" && saved.group) {
       for (const input of inputs) {
         if (input.type === "radio" && input.name === saved.group && formId(input) === saved.formId) {
           input.checked = false;
@@ -1077,31 +1083,44 @@
     return "item:" + input.type + ":" + group + ":" + idx + ":" + label;
   }
 
-  function resolveCommitScopeInputs(btn) {
-    if (!btn) return [];
+  function resolveCommitScope(btn) {
+    if (!btn) return { bound: false, inputs: [] };
     const group = (btn.getAttribute("data-spotter-commit") || "").trim();
     const allInputs = getChoiceInputs();
     if (group) {
       const ownerForm = btn.form || btn.closest("form");
-      const candidates = ownerForm ? allInputs.filter((inp) => inp.form === ownerForm) : allInputs;
-      const byName = candidates.filter((inp) => inp.name === group);
-      if (byName.length > 0) return byName;
+      if (ownerForm) {
+        const byName = allInputs.filter((inp) => inp.form === ownerForm && inp.name === group);
+        if (byName.length > 0) return { bound: true, inputs: byName };
+      }
       let scopeEl = null;
       try {
-        scopeEl = document.querySelector('[data-spotter-commit-scope="' + CSS.escape(group) + '"]');
-        if (!scopeEl) {
-          scopeEl = document.getElementById(group);
+        const byScope = document.querySelectorAll(
+          '[data-spotter-commit-scope="' + CSS.escape(group) + '"]'
+        );
+        if (byScope.length === 1) {
+          scopeEl = byScope[0];
+        } else if (byScope.length === 0) {
+          const byId = document.querySelectorAll("#" + CSS.escape(group));
+          if (byId.length === 1) {
+            scopeEl = byId[0];
+          }
         }
       } catch (_) {
         scopeEl = null;
       }
       if (scopeEl) {
-        return allInputs.filter((inp) => scopeEl.contains(inp));
+        return { bound: true, inputs: allInputs.filter((inp) => scopeEl.contains(inp)) };
       }
-      return [];
+      return { bound: false, inputs: [] };
     }
     const container = btn.closest("form, fieldset, [data-spotter-question], section");
-    return container ? allInputs.filter((inp) => container.contains(inp)) : [];
+    if (!container) return { bound: false, inputs: [] };
+    return { bound: true, inputs: allInputs.filter((inp) => container.contains(inp)) };
+  }
+
+  function resolveCommitScopeInputs(btn) {
+    return resolveCommitScope(btn).inputs;
   }
 
   function isInCommitScope(input) {
@@ -1186,6 +1205,7 @@
   }
 
   document.addEventListener("change", (ev) => {
+    if (!ev.isTrusted) return;
     const target = ev.target;
     if (!target || target.tagName !== "INPUT") return;
     if (target.type !== "radio" && target.type !== "checkbox") return;

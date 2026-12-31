@@ -1090,6 +1090,7 @@
           historyChoice: "Choice",
           choiceCommittedToast: "Selection sent to agent.",
           commitEmptyToast: "Select at least one option first.",
+          commitUnboundToast: "Button is not bound to a choice group (use <form> or data-spotter-commit-scope).",
           jsNone: "JS: none",
           jsNoneTip: "This HTML artifact contains no scripts.",
           jsBlocked: "⚠ JS blocked ({n}) · Allow",
@@ -1156,6 +1157,7 @@
           historyChoice: "Выбор",
           choiceCommittedToast: "Выбор отправлен агенту.",
           commitEmptyToast: "Сначала выберите хотя бы один вариант.",
+          commitUnboundToast: "Кнопка не привязана к группе (нужен <form> или data-spotter-commit-scope).",
           jsNone: "JS: нет",
           jsNoneTip: "В этом HTML-файле нет скриптов.",
           jsBlocked: "⚠ JS блок ({n}) · Вкл",
@@ -1198,6 +1200,9 @@
       let pendingRestoreUnchecked = null;
       let awaitingChoicesRestore = false;
       let approvedAwaitingReload = false;
+      const commitQueue = [];
+      let commitDraining = false;
+      let inFlightCommitSig = null;
       const rawBasePath = boot.rawBasePath || ("/raw/" + boot.sessionId + "/");
 
       function choicesMatch(a, b) {
@@ -2048,6 +2053,7 @@
       }
 
       function reloadIframe() {
+        commitQueue.length = 0;
         if (!awaitingChoicesRestore) {
           const active = getActiveChoices();
           const combinedUnchecked = uncheckedChoices.concat(approvedUncheckedChoices);
@@ -2153,12 +2159,74 @@
         } finally {
           sendBtn.disabled = false;
           approveBtn.disabled = !displayedRevision || awaitingChoicesRestore;
+          if (commitQueue.length > 0) {
+            drainCommitQueue();
+          }
         }
       }
 
-      async function commitChoicesAsFeedback(choices) {
+      function commitSignature(choices, revision) {
+        return (revision || "") + ":" + choices.map((c) => c.key || "").sort().join("|");
+      }
+
+      async function drainCommitQueue() {
+        if (commitDraining || sendBtn.disabled || commitQueue.length === 0) {
+          return;
+        }
+        commitDraining = true;
+        sendBtn.disabled = true;
+        approveBtn.disabled = true;
+        try {
+          while (commitQueue.length > 0) {
+            const entry = commitQueue.shift();
+            if (!displayedRevision || entry.revision !== displayedRevision || awaitingChoicesRestore) {
+              commitQueue.length = 0;
+              showToast(t("staleFeedback"), true);
+              break;
+            }
+            inFlightCommitSig = entry.sig;
+            const payload = {
+              revision: entry.revision,
+              general_message: "",
+              annotations: [],
+              choices: entry.choices.map(({ question, label, value, group, formId, kind, target_id }) => ({
+                question: question || "",
+                label,
+                value: value || "",
+                group: group || "",
+                form_id: formId || "",
+                kind: kind || "",
+                target_id: target_id || ""
+              }))
+            };
+            try {
+              const res = await apiPost("feedback", payload);
+              postToIframe({
+                type: "spotter:clear_choices",
+                exactOnly: true,
+                choices: entry.choices.map((c) => Object.assign({}, c))
+              });
+              recordSubmittedBatch(res.batch);
+              syncTargetStates();
+              renderActivity({ scrollToBottom: true });
+              showToast(t("choiceCommittedToast"), false);
+            } catch (err) {
+              commitQueue.length = 0;
+              showToast(String(err), true);
+              break;
+            }
+            inFlightCommitSig = null;
+          }
+        } finally {
+          commitDraining = false;
+          inFlightCommitSig = null;
+          sendBtn.disabled = false;
+          approveBtn.disabled = !displayedRevision || awaitingChoicesRestore;
+        }
+      }
+
+      function commitChoicesAsFeedback(choices) {
         if (
-          sendBtn.disabled ||
           !displayedRevision ||
           awaitingChoicesRestore ||
           !Array.isArray(choices) ||
@@ -2166,38 +2234,16 @@
         ) {
           return;
         }
-        const payload = {
-          revision: displayedRevision,
-          general_message: "",
-          annotations: [],
-          choices: choices.map(({ question, label, value, group, formId, kind, target_id }) => ({
-            question: question || "",
-            label,
-            value: value || "",
-            group: group || "",
-            form_id: formId || "",
-            kind: kind || "",
-            target_id: target_id || ""
-          }))
-        };
-        sendBtn.disabled = true;
-        approveBtn.disabled = true;
-        try {
-          const res = await apiPost("feedback", payload);
-          postToIframe({
-            type: "spotter:clear_choices",
-            choices: choices.map((c) => Object.assign({}, c))
-          });
-          recordSubmittedBatch(res.batch);
-          syncTargetStates();
-          renderActivity({ scrollToBottom: true });
-          showToast(t("choiceCommittedToast"), false);
-        } catch (err) {
-          showToast(String(err), true);
-        } finally {
-          sendBtn.disabled = false;
-          approveBtn.disabled = !displayedRevision || awaitingChoicesRestore;
+        const sig = commitSignature(choices, displayedRevision);
+        if (sig === inFlightCommitSig || commitQueue.some((entry) => entry.sig === sig)) {
+          return;
         }
+        commitQueue.push({
+          choices: choices.map((c) => Object.assign({}, c)),
+          revision: displayedRevision,
+          sig
+        });
+        drainCommitQueue();
       }
 
       async function handleToggleJs() {
@@ -2436,6 +2482,8 @@
             });
             showToast(t("choiceSelectedToast"), false);
           }
+        } else if (msg.type === "spotter:commit_unbound") {
+          showToast(t("commitUnboundToast"), true);
         } else if (msg.type === "spotter:commit_empty") {
           showToast(t("commitEmptyToast"), true);
         } else if (msg.type === "spotter:commit_choices" && Array.isArray(msg.choices)) {

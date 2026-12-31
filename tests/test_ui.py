@@ -1035,3 +1035,123 @@ def test_data_spotter_commit_sends_single_group_as_feedback_without_ending_revie
     assert polled2["choices"][0]["item_id"] == "B2.1"
     assert polled2["choices"][0]["target_id"] == "step2"
 
+
+def test_commit_ignores_untrusted_js_clicks_even_when_local_js_enabled(
+    page: Page, start_spotter: Callable[..., SpotterServer]
+) -> None:
+    spotter = start_spotter(watch_interval=0.1)
+    _, sid, url = spotter.open_artifact(
+        """<!doctype html><html><body>
+        <script>window.__demoLoaded = true;</script>
+        <section id="sec">
+          <label><input type="radio" name="opt" value="v1" data-spotter-choice data-spotter-question="Pick" data-spotter-label="Option 1"> Option 1</label>
+          <button type="button" data-spotter-commit="sec">Go</button>
+        </section>
+        </body></html>"""
+    )
+    _open_review(page, url)
+
+    page.locator("#jsToggleBtn").click()
+    expect(page.locator("#jsToggleBtn")).to_have_class("js-on")
+
+    frame = page.frame_locator("#artifact")
+    frame.locator("body").evaluate(
+        """() => {
+            const inp = document.querySelector('input[value="v1"]');
+            const btn = document.querySelector('button[data-spotter-commit="sec"]');
+            inp.click();
+            btn.click();
+        }"""
+    )
+    expect(page.locator("#activityCount")).to_have_text("0")
+    assert spotter.poll(sid)["status"] == "waiting"
+
+    frame.locator('input[value="v1"]').check()
+    frame.locator('button[data-spotter-commit="sec"]').click()
+    expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_contain_text("Option 1")
+    polled = spotter.poll(sid)
+    assert polled["status"] == "feedback"
+    assert [c["label"] for c in polled["choices"]] == ["Option 1"]
+
+
+def test_commit_radio_exact_uncheck_fifo_queue_and_fail_closed_unbound_scope(
+    page: Page, start_spotter: Callable[..., SpotterServer]
+) -> None:
+    spotter = start_spotter(watch_interval=0.1)
+    _, sid, url = spotter.open_artifact(
+        """<!doctype html><html><body>
+        <form id="f1">
+          <label><input type="radio" name="action" value="db" data-spotter-choice data-spotter-question="DB" data-spotter-label="DB Change"> DB Change</label>
+        </form>
+        <form id="f2">
+          <label><input type="radio" name="action" value="deploy" data-spotter-choice data-spotter-question="Deploy" data-spotter-label="Deploy Change"> Deploy Change</label>
+        </form>
+        <button type="button" data-spotter-commit="action">Loose</button>
+
+        <section id="race">
+          <label><input type="radio" name="race" value="a" data-spotter-choice data-spotter-question="Race" data-spotter-label="Radio A"> Radio A</label>
+          <label><input type="radio" name="race" value="b" data-spotter-choice data-spotter-question="Race" data-spotter-label="Radio B"> Radio B</label>
+          <button type="button" data-spotter-commit="race">Commit Race</button>
+        </section>
+
+        <section id="q1">
+          <label><input type="checkbox" name="q1" value="1" data-spotter-choice data-spotter-question="Q1" data-spotter-label="Item 1"> Item 1</label>
+          <button type="button" data-spotter-commit="q1">Commit Q1</button>
+        </section>
+        <section id="q2">
+          <label><input type="checkbox" name="q2" value="2" data-spotter-choice data-spotter-question="Q2" data-spotter-label="Item 2"> Item 2</label>
+          <button type="button" data-spotter-commit="q2">Commit Q2</button>
+        </section>
+        </body></html>"""
+    )
+    _open_review(page, url)
+    frame = page.frame_locator("#artifact")
+
+    # I-04: Unbound button outside <form> fails closed with explicit error toast and steals nothing.
+    frame.locator('input[value="db"]').check()
+    frame.locator('input[value="deploy"]').check()
+    frame.locator('button[data-spotter-commit="action"]').click()
+    expect(page.locator("#toast")).to_contain_text("Button is not bound to a choice group")
+    assert spotter.poll(sid)["status"] == "waiting"
+    expect(frame.locator('input[value="db"]')).to_be_checked()
+    expect(frame.locator('input[value="deploy"]')).to_be_checked()
+
+    # Delay feedback POST requests briefly so in-flight races and FIFO queueing are deterministic.
+    delayed_count = {"n": 0}
+
+    def _delay_feedback(route) -> None:
+        if route.request.method == "POST":
+            delayed_count["n"] += 1
+            if delayed_count["n"] <= 2:
+                page.wait_for_timeout(300)
+        route.continue_()
+
+    page.route("**/api/sessions/*/feedback", _delay_feedback)
+
+    # I-02: Switching from Radio A to Radio B while A's commit is in flight preserves Radio B.
+    frame.locator('input[value="a"]').check()
+    frame.locator('button[data-spotter-commit="race"]').click()
+    page.wait_for_timeout(50)
+    frame.locator('input[value="b"]').check()
+    expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_contain_text("Radio A")
+    expect(frame.locator('input[value="a"]')).not_to_be_checked()
+    expect(frame.locator('input[value="b"]')).to_be_checked()
+    polled_race = spotter.poll(sid)
+    assert polled_race["status"] == "feedback"
+    assert [c["label"] for c in polled_race["choices"]] == ["Radio A"]
+
+    # I-03: Clicking Commit Q1 and immediately Commit Q2 delivers both in FIFO order.
+    frame.locator('input[value="1"]').check()
+    frame.locator('input[value="2"]').check()
+    frame.locator('button[data-spotter-commit="q1"]').click()
+    frame.locator('button[data-spotter-commit="q2"]').click()
+    expect(page.locator('.history-item-wrap[data-item-id="B2.1"]')).to_contain_text("Item 1")
+    expect(page.locator('.history-item-wrap[data-item-id="B3.1"]')).to_contain_text("Item 2")
+    polled_fifo = spotter.poll(sid)
+    assert polled_fifo["status"] == "feedback"
+    assert [(c["item_id"], c["label"]) for c in polled_fifo["choices"]] == [
+        ("B2.1", "Item 1"),
+        ("B3.1", "Item 2"),
+    ]
+
+

@@ -881,6 +881,12 @@ def test_frontend_assets_contain_choice_and_selector_fixes() -> None:
     assert "if (sendBtn.disabled) return;" in shell_html
     assert "if (allowLocalJs !== prevAllow)" in shell_html
     assert "data-spotter-commit" in inject_js
+    assert "ev.isTrusted" in inject_js
+    assert "exactOnly" in inject_js
+    assert "exactOnly" in shell_html
+    assert "commitQueue" in shell_html
+    assert "spotter:commit_unbound" in inject_js
+    assert "spotter:commit_unbound" in shell_html
     assert "spotter:clear_choices" in inject_js
     assert "spotter:clear_choices" in shell_html
     assert "clearChoicesBtn" in shell_html
