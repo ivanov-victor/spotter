@@ -654,6 +654,18 @@
   }, true);
 
   document.addEventListener("click", (ev) => {
+    const rawTarget = ev.target && ev.target.closest ? ev.target : null;
+    if (rawTarget) {
+      const labelEl = rawTarget.closest("label");
+      const ctrl = rawTarget.tagName === "INPUT" ? rawTarget : (labelEl ? labelEl.control : null);
+      if (ctrl && (ctrl.type === "radio" || ctrl.type === "checkbox")) {
+        if (ev.isTrusted) {
+          markTrustedActivation(ctrl);
+        } else if (rawTarget.tagName === "INPUT" && !recentTrustedLabelClicks.has(ctrl)) {
+          clearTrustedActivation(ctrl);
+        }
+      }
+    }
     if (ev.defaultPrevented || ev.composedPath().includes(host) || pickerEnabled || ev.altKey || pendingDraft) {
       return;
     }
@@ -672,7 +684,10 @@
         return;
       }
       const allInputs = getChoiceInputs();
-      const targetAnchor = commitBtn.closest("[data-spotter-question], form, fieldset, section") || commitBtn;
+      const targetAnchor =
+        scope.container ||
+        commitBtn.closest("[data-spotter-question], form, fieldset, section") ||
+        commitBtn;
       const target_id = extractTargetId(targetAnchor);
       const committed = selectedInputs.map((inp) => {
         const idx = allInputs.indexOf(inp);
@@ -690,7 +705,12 @@
           target_id
         };
       });
-      postToShell({ type: "spotter:commit_choices", choices: committed });
+      const commitId = "c" + nextCommitId++;
+      pendingCommits.set(
+        commitId,
+        selectedInputs.map((inp) => ({ input: inp, seq: getInputSeq(inp) }))
+      );
+      postToShell({ type: "spotter:commit_choices", commitId, choices: committed });
       return;
     }
     const link = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
@@ -875,12 +895,24 @@
       uncheckChoiceTargets(inputs, msg.choice);
       emitChoices(null, { synced: true });
     } else if (msg.type === "spotter:clear_choices" && Array.isArray(msg.choices)) {
-      const inputs = getChoiceInputs();
-      const opts = { exactOnly: Boolean(msg.exactOnly) };
-      for (const c of msg.choices) {
-        uncheckChoiceTargets(inputs, c, opts);
+      if (msg.commitId && pendingCommits.has(msg.commitId)) {
+        const refs = pendingCommits.get(msg.commitId);
+        pendingCommits.delete(msg.commitId);
+        for (const ref of refs) {
+          if (ref.input && ref.input.isConnected && getInputSeq(ref.input) === ref.seq) {
+            ref.input.checked = false;
+            interactedInputs.delete(ref.input);
+          }
+        }
+        emitChoices(null, { synced: true });
+      } else {
+        const inputs = getChoiceInputs();
+        const opts = { exactOnly: Boolean(msg.exactOnly) };
+        for (const c of msg.choices) {
+          uncheckChoiceTargets(inputs, c, opts);
+        }
+        emitChoices(null, { synced: true });
       }
-      emitChoices(null, { synced: true });
     } else if (msg.type === "spotter:restore_choices" && Array.isArray(msg.choices)) {
       const inputs = getChoiceInputs();
       if (Array.isArray(msg.unchecked)) {
@@ -929,6 +961,84 @@
 
   const interactedGroups = new Set();
   const interactedInputs = new Set();
+  const trustedActivationInputs = new Map();
+  const trustedActivationGroups = new Map();
+  const recentTrustedLabelClicks = new WeakSet();
+  let nextActivationToken = 1;
+  let nextCommitId = 1;
+  const pendingCommits = new Map();
+  const inputChangeSeq = new WeakMap();
+
+  function getInputSeq(input) {
+    return inputChangeSeq.get(input) || 0;
+  }
+
+  function bumpInputSeq(input) {
+    const next = getInputSeq(input) + 1;
+    inputChangeSeq.set(input, next);
+    return next;
+  }
+
+  function clearTrustedActivation(ctrl) {
+    trustedActivationInputs.delete(ctrl);
+    if (ctrl.type === "radio" && ctrl.name) {
+      trustedActivationGroups.delete(groupKey(ctrl));
+    }
+  }
+
+  function markTrustedActivation(ctrl) {
+    const token = nextActivationToken++;
+    trustedActivationInputs.set(ctrl, token);
+    recentTrustedLabelClicks.add(ctrl);
+    const gKey = ctrl.type === "radio" && ctrl.name ? groupKey(ctrl) : null;
+    if (gKey) trustedActivationGroups.set(gKey, token);
+    setTimeout(() => {
+      if (trustedActivationInputs.get(ctrl) === token) {
+        trustedActivationInputs.delete(ctrl);
+        recentTrustedLabelClicks.delete(ctrl);
+      }
+      if (gKey && trustedActivationGroups.get(gKey) === token) {
+        trustedActivationGroups.delete(gKey);
+      }
+    }, 0);
+  }
+
+  function consumeTrustedActivation(ctrl) {
+    if (trustedActivationInputs.has(ctrl)) {
+      clearTrustedActivation(ctrl);
+      return true;
+    }
+    if (ctrl.type === "radio" && ctrl.name && trustedActivationGroups.has(groupKey(ctrl))) {
+      trustedActivationGroups.delete(groupKey(ctrl));
+      return true;
+    }
+    return false;
+  }
+
+  document.addEventListener("keydown", (ev) => {
+    if (!ev.isTrusted) return;
+    const target = ev.target;
+    if (!target || target.tagName !== "INPUT") return;
+    if (target.type !== "radio" && target.type !== "checkbox") return;
+    if (
+      ev.key === "ArrowUp" ||
+      ev.key === "ArrowDown" ||
+      ev.key === "ArrowLeft" ||
+      ev.key === "ArrowRight"
+    ) {
+      markTrustedActivation(target);
+    }
+  }, true);
+
+  document.addEventListener("keyup", (ev) => {
+    if (!ev.isTrusted) return;
+    const target = ev.target;
+    if (!target || target.tagName !== "INPUT") return;
+    if (target.type !== "radio" && target.type !== "checkbox") return;
+    if (ev.key === " " || ev.key === "Spacebar") {
+      markTrustedActivation(target);
+    }
+  }, true);
 
   function formId(input) {
     const form = input.form;
@@ -1080,14 +1190,14 @@
   }
 
   function resolveCommitScope(btn) {
-    if (!btn) return { bound: false, inputs: [] };
+    if (!btn) return { bound: false, inputs: [], container: null };
     const group = (btn.getAttribute("data-spotter-commit") || "").trim();
     const allInputs = getChoiceInputs();
     if (group) {
       const ownerForm = btn.form || btn.closest("form");
       if (ownerForm) {
         const byName = allInputs.filter((inp) => inp.form === ownerForm && inp.name === group);
-        if (byName.length > 0) return { bound: true, inputs: byName };
+        if (byName.length > 0) return { bound: true, inputs: byName, container: ownerForm };
       }
       let scopeEl = null;
       try {
@@ -1106,13 +1216,21 @@
         scopeEl = null;
       }
       if (scopeEl) {
-        return { bound: true, inputs: allInputs.filter((inp) => scopeEl.contains(inp)) };
+        return {
+          bound: true,
+          inputs: allInputs.filter((inp) => scopeEl.contains(inp)),
+          container: scopeEl
+        };
       }
-      return { bound: false, inputs: [] };
+      return { bound: false, inputs: [], container: null };
     }
     const container = btn.closest("form, fieldset, [data-spotter-question], section");
-    if (!container) return { bound: false, inputs: [] };
-    return { bound: true, inputs: allInputs.filter((inp) => container.contains(inp)) };
+    if (!container) return { bound: false, inputs: [], container: null };
+    return {
+      bound: true,
+      inputs: allInputs.filter((inp) => container.contains(inp)),
+      container
+    };
   }
 
   function resolveCommitScopeInputs(btn) {
@@ -1201,14 +1319,20 @@
   }
 
   document.addEventListener("change", (ev) => {
-    if (!ev.isTrusted) return;
     const target = ev.target;
     if (!target || target.tagName !== "INPUT") return;
     if (target.type !== "radio" && target.type !== "checkbox") return;
     if (host.contains(target)) return;
     if (target.hasAttribute("data-spotter-ignore") || target.closest("[data-spotter-ignore]")) return;
 
-    interactedInputs.add(target);
+    bumpInputSeq(target);
+    if (!ev.isTrusted || !consumeTrustedActivation(target)) return;
+
+    if (target.checked) {
+      interactedInputs.add(target);
+    } else {
+      interactedInputs.delete(target);
+    }
     if (target.name) {
       interactedGroups.add(groupKey(target));
     }

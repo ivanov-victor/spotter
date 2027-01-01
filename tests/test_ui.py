@@ -1045,6 +1045,7 @@ def test_commit_ignores_untrusted_js_clicks_even_when_local_js_enabled(
         <script>window.__demoLoaded = true;</script>
         <section id="sec">
           <label><input type="radio" name="opt" value="v1" data-spotter-choice data-spotter-question="Pick" data-spotter-label="Option 1"> Option 1</label>
+          <label><input type="radio" name="opt" value="v2" data-spotter-choice data-spotter-question="Pick" data-spotter-label="Option 2"> Option 2</label>
           <button type="button" data-spotter-commit="sec">Go</button>
         </section>
         </body></html>"""
@@ -1066,12 +1067,20 @@ def test_commit_ignores_untrusted_js_clicks_even_when_local_js_enabled(
     expect(page.locator("#activityCount")).to_have_text("0")
     assert spotter.poll(sid)["status"] == "waiting"
 
-    frame.locator('input[value="v1"]').check()
+    # Even a REAL user click on Commit must NOT send the JS-checked radio (v1).
+    expect(frame.locator('input[value="v1"]')).to_be_checked()
     frame.locator('button[data-spotter-commit="sec"]').click()
-    expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_contain_text("Option 1")
+    expect(page.locator("#toast")).to_contain_text("Select at least one option first.")
+    expect(page.locator("#activityCount")).to_have_text("0")
+    assert spotter.poll(sid)["status"] == "waiting"
+
+    # Real user selecting Option 2 and clicking Commit sends Option 2.
+    frame.locator('input[value="v2"]').check()
+    frame.locator('button[data-spotter-commit="sec"]').click()
+    expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_contain_text("Option 2")
     polled = spotter.poll(sid)
     assert polled["status"] == "feedback"
-    assert [c["label"] for c in polled["choices"]] == ["Option 1"]
+    assert [c["label"] for c in polled["choices"]] == ["Option 2"]
 
 
 def test_commit_radio_exact_uncheck_fifo_queue_and_fail_closed_unbound_scope(
@@ -1350,6 +1359,111 @@ def test_round3_review_fixes_aba_resubmit_and_http_500_queue_error(
     expect(toast).to_contain_text("Q1 — Item One")
     expect(toast).to_contain_text("Q2 — Item Two")
     expect(toast).not_to_contain_text("File changed")
+
+
+def test_round4_review_fixes_spoofed_change_exact_ref_seq_race_and_remote_target_id(
+    page: Page, start_spotter: Callable[..., SpotterServer]
+) -> None:
+    spotter = start_spotter(watch_interval=30.0)
+    _, sid, url = spotter.open_artifact(
+        """<!doctype html><html><body>
+        <script>window.__round4Ready = true;</script>
+        <section id="approve-sec">
+          <label><input type="checkbox" name="spoof_app" value="bad" data-spotter-choice data-spotter-question="Spoof Approve" data-spotter-label="Spoofed Opt"> Spoofed Opt</label>
+          <label><input type="checkbox" name="real_app" value="good" data-spotter-choice data-spotter-question="Real Approve" data-spotter-label="Real Opt"> Real Opt</label>
+        </section>
+
+        <section id="dup-s1" data-spotter-commit-scope="s1">
+          <h2>First Section</h2>
+          <label><input type="checkbox" name="dup" value="yes" data-spotter-choice data-spotter-question="Dup S1" data-spotter-label="First Dup"> First Dup</label>
+          <button type="button" data-spotter-commit="s1">Commit S1</button>
+        </section>
+        <section id="dup-s2" data-spotter-commit-scope="s2">
+          <h2>Second Section</h2>
+          <label><input type="checkbox" name="dup" value="yes" data-spotter-choice data-spotter-question="Dup S2" data-spotter-label="Second Dup"> Second Dup</label>
+          <button type="button" data-spotter-commit="s2">Commit S2</button>
+        </section>
+
+        <section id="race-seq">
+          <label><input type="checkbox" name="race_seq" value="r1" data-spotter-choice data-spotter-question="Race Seq" data-spotter-label="Seq Opt"> Seq Opt</label>
+          <button type="button" data-spotter-commit="race-seq">Commit Seq</button>
+        </section>
+
+        <section id="remote-sec">
+          <label><input type="radio" name="rem" value="v1" data-spotter-choice data-spotter-question="Remote Q" data-spotter-label="Remote Opt"> Remote Opt</label>
+        </section>
+        <footer id="footer-bar">
+          <button type="button" data-spotter-commit="remote-sec">Commit Remote</button>
+        </footer>
+        </body></html>"""
+    )
+    _open_review(page, url)
+    frame = page.frame_locator("#artifact")
+
+    # I-01: JS input.click() emits a trusted change event in browsers, but must NOT be counted
+    # when the user genuinely clicks Commit or Approve.
+    page.locator("#jsToggleBtn").click()
+    expect(page.locator("#jsToggleBtn")).to_have_class("js-on")
+    expect(page.locator("#approveBtn")).to_be_enabled()
+
+    frame.locator("body").evaluate(
+        """() => {
+            document.querySelector('input[name="spoof_app"]').click();
+        }"""
+    )
+    expect(frame.locator('input[name="spoof_app"]')).to_be_checked()
+    expect(page.locator("#choicesCount")).to_have_text("0")
+
+    # I-02: Two checkboxes without id sharing name="dup" and value="yes" outside <form>.
+    # Committing s2 must uncheck s2 ONLY, leaving s1 checked.
+    s1_box = frame.locator('#dup-s1 input[name="dup"]')
+    s2_box = frame.locator('#dup-s2 input[name="dup"]')
+    s1_box.check()
+    s2_box.check()
+    frame.locator('button[data-spotter-commit="s2"]').click()
+    expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_contain_text("Second Dup")
+    expect(s2_box).not_to_be_checked()
+    expect(s1_box).to_be_checked()
+    polled_dup = spotter.poll(sid)
+    assert [c["label"] for c in polled_dup["choices"]] == ["Second Dup"]
+
+    # I-04: Remote commit button inside #footer-bar bound to #remote-sec must set target_id="remote-sec".
+    frame.locator('#remote-sec input[value="v1"]').check()
+    frame.locator('button[data-spotter-commit="remote-sec"]').click()
+    expect(page.locator('.history-item-wrap[data-item-id="B2.1"]')).to_contain_text("Remote Opt")
+    polled_rem = spotter.poll(sid)
+    assert polled_rem["choices"][0]["target_id"] == "remote-sec"
+
+    # I-03: Unchecking and re-checking the same checkbox while Commit POST is in flight
+    # must NOT be wiped by the late response of that earlier POST.
+    delayed = {"once": False}
+
+    def _delay_once(route) -> None:
+        if route.request.method == "POST" and not delayed["once"]:
+            delayed["once"] = True
+            page.wait_for_timeout(300)
+        route.continue_()
+
+    page.route("**/api/sessions/*/feedback", _delay_once)
+    seq_box = frame.locator('input[name="race_seq"]')
+    seq_box.check()
+    frame.locator('button[data-spotter-commit="race-seq"]').click()
+    page.wait_for_timeout(60)
+    seq_box.uncheck()
+    seq_box.check()
+    expect(page.locator('.history-item-wrap[data-item-id="B3.1"]')).to_contain_text("Seq Opt")
+    expect(seq_box).to_be_checked()
+    polled_seq = spotter.poll(sid)
+    assert [c["label"] for c in polled_seq["choices"]] == ["Seq Opt"]
+
+    # Confirm I-01 on real Approve click: real_app is delivered, spoof_app is NOT.
+    frame.locator('input[name="real_app"]').check()
+    expect(page.locator("#choicesCount")).to_have_text("1")
+    page.locator("#approveBtn").click()
+    expect(page.locator("#toast")).to_contain_text("approved")
+    polled_app = spotter.poll(sid)
+    assert polled_app["status"] == "approved"
+    assert [c["label"] for c in polled_app["choices"]] == ["Real Opt"]
 
 
 

@@ -2254,6 +2254,7 @@
                 postToIframe({
                   type: "spotter:clear_choices",
                   exactOnly: true,
+                  commitId: entry.commitId || undefined,
                   choices: entry.choices.map((c) => Object.assign({}, c))
                 });
               }
@@ -2289,7 +2290,7 @@
         }
       }
 
-      function commitChoicesAsFeedback(choices) {
+      function commitChoicesAsFeedback(choices, commitId) {
         if (
           !displayedRevision ||
           awaitingChoicesRestore ||
@@ -2304,6 +2305,7 @@
           return;
         }
         commitQueue.push({
+          commitId: commitId || null,
           choices: choices.map((c) => Object.assign({}, c)),
           revision: displayedRevision,
           sig
@@ -2552,7 +2554,7 @@
         } else if (msg.type === "spotter:commit_empty") {
           showToast(t("commitEmptyToast"), true);
         } else if (msg.type === "spotter:commit_choices" && Array.isArray(msg.choices)) {
-          commitChoicesAsFeedback(msg.choices);
+          commitChoicesAsFeedback(msg.choices, msg.commitId);
         } else if (msg.type === "spotter:focus_annotation" && msg.id) {
           const card = draftsList.querySelector('[data-id="' + CSS.escape(msg.id) + '"]');
           if (card) {
