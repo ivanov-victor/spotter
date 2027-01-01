@@ -856,14 +856,16 @@ def _format_choices_lines(choices: list[dict[str, Any]]) -> list[str]:
         return []
     lines = [f"Selected choices ({len(choices)}):"]
     for item in choices:
+        item_id = (item.get("item_id") or "").strip()
         question = (item.get("question") or "").strip()
         label = (item.get("label") or "").strip()
         value = (item.get("value") or "").strip()
+        id_prefix = f"[{item_id}] " if item_id else ""
         prefix = f"[{question}] " if question else ""
         suffix = ""
         if value and value.lower() != "on" and value != label:
             suffix = f" (value: {value})"
-        lines.append(f"- {prefix}{label}{suffix}")
+        lines.append(f"- {id_prefix}{prefix}{label}{suffix}")
     return lines
 
 
@@ -1240,8 +1242,9 @@ def _cmd_history(args: argparse.Namespace) -> int:
                     ]
                     suffix = f" (changed: {', '.join(changed)})" if changed else ""
                     print(f"-> [{rep.get('status', 'answered')}] {rep.get('message', '')}{suffix}")
-            for line in _format_choices_lines(entry.get("choices", [])):
-                print(line)
+            if not any(it.get("kind") == "choice" for it in entry_items):
+                for line in _format_choices_lines(entry.get("choices", [])):
+                    print(line)
             continue
         message = entry.get("text") or entry.get("general_message")
         if message:

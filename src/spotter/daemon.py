@@ -975,6 +975,12 @@ def create_app(
             }
             if batches[-1]["batch_id"]:
                 result["batch_id"] = batches[-1]["batch_id"]
+            feedback_choice_events = [
+                ev
+                for ev in actions
+                if ev.event_type == "feedback" and not ev.expired_approval and ev.choices
+            ]
+            feedback_choices = _merge_choices(feedback_choice_events)
             if last.event_type == "approved":
                 if current_revision and last.revision == current_revision:
                     # A correction or a version change starts a fresh set of decisions.
@@ -983,10 +989,20 @@ def create_app(
                         if ev.event_type != "approved" or ev.revision != current_revision:
                             break
                         approvals.append(ev)
+                    current_fb_choices = [
+                        ev
+                        for ev in feedback_choice_events
+                        if ev.revision == current_revision
+                    ]
+                    choice_sources = (
+                        current_fb_choices + approvals[::-1]
+                        if current_fb_choices
+                        else approvals[::-1]
+                    )
                     result.update(
                         status="approved",
                         revision=current_revision,
-                        choices=_merge_choices(approvals[::-1]),
+                        choices=_merge_choices(choice_sources),
                     )
                 else:
                     result.update(
@@ -994,10 +1010,15 @@ def create_app(
                         approved_revision=last.revision,
                         revision=current_revision,
                     )
-            elif any(ev.event_type == "approved" for ev in actions):
-                result["approval_invalidated"] = "later_feedback"
-            elif any(ev.expired_approval for ev in actions):
-                result["approval_invalidated"] = "daemon_restarted"
+                    if feedback_choices:
+                        result["choices"] = feedback_choices
+            else:
+                if any(ev.event_type == "approved" for ev in actions):
+                    result["approval_invalidated"] = "later_feedback"
+                elif any(ev.expired_approval for ev in actions):
+                    result["approval_invalidated"] = "daemon_restarted"
+                if feedback_choices:
+                    result["choices"] = feedback_choices
             # Build the result before committing. On failure the queue stays retryable.
             await run_history(History.delivered, actions)
             delivered_ids = [
@@ -1624,7 +1645,8 @@ def create_app(
         session = get_session_or_404(session_id)
         general_message = req.general_message.strip()
         annotations = [item.model_dump() for item in req.annotations]
-        if not general_message and not annotations:
+        choices = [item.model_dump() for item in req.choices]
+        if not general_message and not annotations and not choices:
             raise HTTPException(status_code=400, detail="Empty feedback batch")
         revision = _artifact_revision(session.file_path)
         if not revision or (req.revision is not None and req.revision != revision):
@@ -1637,6 +1659,7 @@ def create_app(
             kind="feedback",
             general_message=general_message,
             annotations=annotations,
+            choices=choices,
             revision=revision,
         )
         return await enqueue_batch(session, batch)

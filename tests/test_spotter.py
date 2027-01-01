@@ -480,27 +480,17 @@ def test_choices_roundtrip_and_approve(isolated_env) -> None:
     base = f"http://{info['host']}:{info['port']}"
     headers = {"X-Spotter-Token": info["token"]}
 
-    # Feedback with empty message/annotations (even if caller passes choices) is rejected (400).
+    # Completely empty feedback (no message, annotations, or choices) is rejected (400).
     r_empty = httpx.post(
         f"{base}/api/sessions/{sid}/feedback",
         headers=headers,
-        json={
-            "general_message": "",
-            "annotations": [],
-            "choices": [
-                {
-                    "question": "Security mode",
-                    "label": "Variant 1: Strict + JS toggle",
-                    "value": "v1",
-                    "group": "sec-mode",
-                }
-            ],
-        },
+        json={"general_message": "", "annotations": [], "choices": []},
         timeout=5.0,
     )
     assert r_empty.status_code == 400
 
-    # Feedback with a message ignores choices so tentative selections are not sent during discussion.
+    # Feedback with choices (e.g. from data-spotter-commit) delivers them with item IDs
+    # while keeping status: feedback so the review loop stays open.
     r_fb = httpx.post(
         f"{base}/api/sessions/{sid}/feedback",
         headers=headers,
@@ -524,7 +514,9 @@ def test_choices_roundtrip_and_approve(isolated_env) -> None:
     assert poll_res.returncode == 0
     assert "status: feedback" in poll_res.stdout
     assert "Still discussing options" in poll_res.stdout
-    assert "Selected choices" not in poll_res.stdout
+    assert "Selected choices (1):" in poll_res.stdout
+    assert "[B1.2]" in poll_res.stdout
+    assert "[Security mode] Variant 2: Strict forever" in poll_res.stdout
 
     # Approve delivers choices (and merges multiple queued approvals keeping latest per radio group).
     r_app1 = httpx.post(
@@ -888,10 +880,22 @@ def test_frontend_assets_contain_choice_and_selector_fixes() -> None:
     assert "approvedAwaitingReload" in shell_html
     assert "if (sendBtn.disabled) return;" in shell_html
     assert "if (allowLocalJs !== prevAllow)" in shell_html
+    assert "data-spotter-commit" in inject_js
+    assert "ev.isTrusted" in inject_js
+    assert "exactOnly" in inject_js
+    assert "exactOnly" in shell_html
+    assert "commitQueue" in shell_html
+    assert "spotter:commit_unbound" in inject_js
+    assert "spotter:commit_unbound" in shell_html
+    assert "commitQueueDropped" in shell_html
+    assert 'submitter.closest("[data-spotter-commit]")' in inject_js
+    assert "spotter:clear_choices" in inject_js
+    assert "spotter:clear_choices" in shell_html
+    assert "clearChoicesBtn" in shell_html
     assert "const nextAllow = Boolean(res.allow_local_js);" in shell_html
     assert "es.onerror = () =>" in shell_html
     assert 'return "radio:" + group;' in inject_js
-    assert 'document.documentElement.appendChild(host);\n    postToShell({ type: "spotter:ready", revision:' in inject_js
+    assert 'document.documentElement.appendChild(host);\n    clearInitialDefaultChoices();\n    postToShell({ type: "spotter:ready", revision:' in inject_js
     assert "Object.assign" not in shell_html.split('spotter:add_annotation', 1)[1][:350]
     assert 'new EventSource("/events/" + boot.sessionId)' in shell_html
     assert "awaitingChoicesRestore" in shell_html

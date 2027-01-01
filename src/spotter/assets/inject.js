@@ -654,7 +654,63 @@
   }, true);
 
   document.addEventListener("click", (ev) => {
+    const rawTarget = ev.target && ev.target.closest ? ev.target : null;
+    if (rawTarget) {
+      const labelEl = rawTarget.closest("label");
+      const ctrl = rawTarget.tagName === "INPUT" ? rawTarget : (labelEl ? labelEl.control : null);
+      if (ctrl && (ctrl.type === "radio" || ctrl.type === "checkbox")) {
+        if (ev.isTrusted) {
+          markTrustedActivation(ctrl);
+        } else if (rawTarget.tagName === "INPUT" && !recentTrustedLabelClicks.has(ctrl)) {
+          clearTrustedActivation(ctrl);
+        }
+      }
+    }
     if (ev.defaultPrevented || ev.composedPath().includes(host) || pickerEnabled || ev.altKey || pendingDraft) {
+      return;
+    }
+    const commitBtn = ev.target && ev.target.closest ? ev.target.closest("[data-spotter-commit]") : null;
+    if (commitBtn) {
+      if (!ev.isTrusted) return;
+      ev.preventDefault();
+      const scope = resolveCommitScope(commitBtn);
+      if (!scope.bound) {
+        postToShell({ type: "spotter:commit_unbound" });
+        return;
+      }
+      const selectedInputs = scope.inputs.filter((inp) => inp.checked && interactedInputs.has(inp));
+      if (selectedInputs.length === 0) {
+        postToShell({ type: "spotter:commit_empty" });
+        return;
+      }
+      const allInputs = getChoiceInputs();
+      const targetAnchor =
+        scope.container ||
+        commitBtn.closest("[data-spotter-question], form, fieldset, section") ||
+        commitBtn;
+      const target_id = extractTargetId(targetAnchor);
+      const committed = selectedInputs.map((inp) => {
+        const idx = allInputs.indexOf(inp);
+        const question = extractChoiceQuestion(inp);
+        const label = extractChoiceLabel(inp);
+        return {
+          key: buildChoiceKey(inp, idx, question, label),
+          kind: inp.type,
+          inputId: inp.id || "",
+          formId: formId(inp),
+          group: inp.name || "",
+          question,
+          label,
+          value: inp.value || "",
+          target_id
+        };
+      });
+      const commitId = "c" + nextCommitId++;
+      pendingCommits.set(
+        commitId,
+        selectedInputs.map((inp) => ({ input: inp, seq: getInputSeq(inp) }))
+      );
+      postToShell({ type: "spotter:commit_choices", commitId, choices: committed });
       return;
     }
     const link = ev.target && ev.target.closest ? ev.target.closest("a[href]") : null;
@@ -677,6 +733,13 @@
       }
     } catch (_) {}
   }, false);
+
+  document.addEventListener("submit", (ev) => {
+    const submitter = ev.submitter || null;
+    if (submitter && submitter.closest && submitter.closest("[data-spotter-commit]")) {
+      ev.preventDefault();
+    }
+  }, true);
 
   let cspScriptViolations = 0;
   document.addEventListener("securitypolicyviolation", (ev) => {
@@ -831,6 +894,25 @@
       const inputs = getChoiceInputs();
       uncheckChoiceTargets(inputs, msg.choice);
       emitChoices(null, { synced: true });
+    } else if (msg.type === "spotter:clear_choices" && Array.isArray(msg.choices)) {
+      if (msg.commitId && pendingCommits.has(msg.commitId)) {
+        const refs = pendingCommits.get(msg.commitId);
+        pendingCommits.delete(msg.commitId);
+        for (const ref of refs) {
+          if (ref.input && ref.input.isConnected && getInputSeq(ref.input) === ref.seq) {
+            ref.input.checked = false;
+            interactedInputs.delete(ref.input);
+          }
+        }
+        emitChoices(null, { synced: true });
+      } else {
+        const inputs = getChoiceInputs();
+        const opts = { exactOnly: Boolean(msg.exactOnly) };
+        for (const c of msg.choices) {
+          uncheckChoiceTargets(inputs, c, opts);
+        }
+        emitChoices(null, { synced: true });
+      }
     } else if (msg.type === "spotter:restore_choices" && Array.isArray(msg.choices)) {
       const inputs = getChoiceInputs();
       if (Array.isArray(msg.unchecked)) {
@@ -879,6 +961,84 @@
 
   const interactedGroups = new Set();
   const interactedInputs = new Set();
+  const trustedActivationInputs = new Map();
+  const trustedActivationGroups = new Map();
+  const recentTrustedLabelClicks = new WeakSet();
+  let nextActivationToken = 1;
+  let nextCommitId = 1;
+  const pendingCommits = new Map();
+  const inputChangeSeq = new WeakMap();
+
+  function getInputSeq(input) {
+    return inputChangeSeq.get(input) || 0;
+  }
+
+  function bumpInputSeq(input) {
+    const next = getInputSeq(input) + 1;
+    inputChangeSeq.set(input, next);
+    return next;
+  }
+
+  function clearTrustedActivation(ctrl) {
+    trustedActivationInputs.delete(ctrl);
+    if (ctrl.type === "radio" && ctrl.name) {
+      trustedActivationGroups.delete(groupKey(ctrl));
+    }
+  }
+
+  function markTrustedActivation(ctrl) {
+    const token = nextActivationToken++;
+    trustedActivationInputs.set(ctrl, token);
+    recentTrustedLabelClicks.add(ctrl);
+    const gKey = ctrl.type === "radio" && ctrl.name ? groupKey(ctrl) : null;
+    if (gKey) trustedActivationGroups.set(gKey, token);
+    setTimeout(() => {
+      if (trustedActivationInputs.get(ctrl) === token) {
+        trustedActivationInputs.delete(ctrl);
+        recentTrustedLabelClicks.delete(ctrl);
+      }
+      if (gKey && trustedActivationGroups.get(gKey) === token) {
+        trustedActivationGroups.delete(gKey);
+      }
+    }, 0);
+  }
+
+  function consumeTrustedActivation(ctrl) {
+    if (trustedActivationInputs.has(ctrl)) {
+      clearTrustedActivation(ctrl);
+      return true;
+    }
+    if (ctrl.type === "radio" && ctrl.name && trustedActivationGroups.has(groupKey(ctrl))) {
+      trustedActivationGroups.delete(groupKey(ctrl));
+      return true;
+    }
+    return false;
+  }
+
+  document.addEventListener("keydown", (ev) => {
+    if (!ev.isTrusted) return;
+    const target = ev.target;
+    if (!target || target.tagName !== "INPUT") return;
+    if (target.type !== "radio" && target.type !== "checkbox") return;
+    if (
+      ev.key === "ArrowUp" ||
+      ev.key === "ArrowDown" ||
+      ev.key === "ArrowLeft" ||
+      ev.key === "ArrowRight"
+    ) {
+      markTrustedActivation(target);
+    }
+  }, true);
+
+  document.addEventListener("keyup", (ev) => {
+    if (!ev.isTrusted) return;
+    const target = ev.target;
+    if (!target || target.tagName !== "INPUT") return;
+    if (target.type !== "radio" && target.type !== "checkbox") return;
+    if (ev.key === " " || ev.key === "Spacebar") {
+      markTrustedActivation(target);
+    }
+  }, true);
 
   function formId(input) {
     const form = input.form;
@@ -953,9 +1113,9 @@
     return input.name || "";
   }
 
-  function uncheckChoiceTargets(inputs, saved) {
+  function uncheckChoiceTargets(inputs, saved, opts) {
     if (!saved || typeof saved !== "object") return;
-    if (saved.kind === "radio" && saved.group) {
+    if (!(opts && opts.exactOnly) && saved.kind === "radio" && saved.group) {
       for (const input of inputs) {
         if (input.type === "radio" && input.name === saved.group && formId(input) === saved.formId) {
           input.checked = false;
@@ -1029,17 +1189,81 @@
     return "item:" + input.type + ":" + group + ":" + idx + ":" + label;
   }
 
+  function resolveCommitScope(btn) {
+    if (!btn) return { bound: false, inputs: [], container: null };
+    const group = (btn.getAttribute("data-spotter-commit") || "").trim();
+    const allInputs = getChoiceInputs();
+    if (group) {
+      const ownerForm = btn.form || btn.closest("form");
+      if (ownerForm) {
+        const byName = allInputs.filter((inp) => inp.form === ownerForm && inp.name === group);
+        if (byName.length > 0) return { bound: true, inputs: byName, container: ownerForm };
+      }
+      let scopeEl = null;
+      try {
+        const byScope = document.querySelectorAll(
+          '[data-spotter-commit-scope="' + CSS.escape(group) + '"]'
+        );
+        if (byScope.length === 1) {
+          scopeEl = byScope[0];
+        } else if (byScope.length === 0) {
+          const byId = document.querySelectorAll("#" + CSS.escape(group));
+          if (byId.length === 1) {
+            scopeEl = byId[0];
+          }
+        }
+      } catch (_) {
+        scopeEl = null;
+      }
+      if (scopeEl) {
+        return {
+          bound: true,
+          inputs: allInputs.filter((inp) => scopeEl.contains(inp)),
+          container: scopeEl
+        };
+      }
+      return { bound: false, inputs: [], container: null };
+    }
+    const container = btn.closest("form, fieldset, [data-spotter-question], section");
+    if (!container) return { bound: false, inputs: [], container: null };
+    return {
+      bound: true,
+      inputs: allInputs.filter((inp) => container.contains(inp)),
+      container
+    };
+  }
+
+  function resolveCommitScopeInputs(btn) {
+    return resolveCommitScope(btn).inputs;
+  }
+
+  function isInCommitScope(input) {
+    const buttons = document.querySelectorAll("[data-spotter-commit]");
+    for (const btn of buttons) {
+      if (resolveCommitScopeInputs(btn).includes(input)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function clearInitialDefaultChoices() {
+    const inputs = getChoiceInputs();
+    for (const input of inputs) {
+      if (isExplicitSpotterChoice(input) && input.checked && !interactedInputs.has(input)) {
+        input.checked = false;
+      }
+    }
+  }
+
   function collectChoices() {
     const inputs = getChoiceInputs();
     const out = [];
     for (let i = 0; i < inputs.length; i += 1) {
       const input = inputs[i];
       if (!input.checked) continue;
-      const shouldInclude =
-        isExplicitSpotterChoice(input) ||
-        interactedInputs.has(input) ||
-        Boolean(input.name && interactedGroups.has(groupKey(input)));
-      if (!shouldInclude) continue;
+      if (!interactedInputs.has(input)) continue;
+      if (isInCommitScope(input)) continue;
 
       const group = input.name || "";
       const question = extractChoiceQuestion(input);
@@ -1101,16 +1325,28 @@
     if (host.contains(target)) return;
     if (target.hasAttribute("data-spotter-ignore") || target.closest("[data-spotter-ignore]")) return;
 
-    interactedInputs.add(target);
+    bumpInputSeq(target);
+    if (!ev.isTrusted || !consumeTrustedActivation(target)) return;
+
+    if (target.checked) {
+      interactedInputs.add(target);
+    } else {
+      interactedInputs.delete(target);
+    }
     if (target.name) {
       interactedGroups.add(groupKey(target));
     }
-    emitChoices(target);
+    if (!isInCommitScope(target)) {
+      emitChoices(target);
+    } else {
+      emitChoices(null, { synced: true });
+    }
   }, true);
 
   applyLang();
   function notifyReady() {
     document.documentElement.appendChild(host);
+    clearInitialDefaultChoices();
     postToShell({ type: "spotter:ready", revision: "__SPOTTER_REVISION__" });
     emitChoices(null);
   }
