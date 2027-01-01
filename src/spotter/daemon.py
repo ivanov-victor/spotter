@@ -989,9 +989,14 @@ def create_app(
                         if ev.event_type != "approved" or ev.revision != current_revision:
                             break
                         approvals.append(ev)
+                    current_fb_choices = [
+                        ev
+                        for ev in feedback_choice_events
+                        if ev.revision == current_revision
+                    ]
                     choice_sources = (
-                        feedback_choice_events + approvals[::-1]
-                        if feedback_choice_events
+                        current_fb_choices + approvals[::-1]
+                        if current_fb_choices
                         else approvals[::-1]
                     )
                     result.update(

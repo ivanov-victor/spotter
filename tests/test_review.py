@@ -7,7 +7,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from spotter.cli import _format_poll_output
-from spotter.daemon import create_app
+from spotter.daemon import create_app, get_spotter_home
+from spotter.history import History
 
 
 @pytest.fixture
@@ -153,3 +154,36 @@ def test_stale_page_cannot_submit_feedback(review):
         == 409
     )
     assert poll(client, url)["status"] == "waiting"
+
+
+def test_approval_ignores_unversioned_feedback_choices_from_prior_revision(review):
+    client, artifact, url = review
+    sid = url.split("/")[-1]
+    client.post(
+        url + "/feedback", json={"choices": [{"label": "A"}]}
+    ).raise_for_status()
+
+    # Simulate an unversioned/revisionless pending feedback row from an older state
+    # that expire_stale() cannot drop because revision is None.
+    history = History(get_spotter_home())
+    with history.connect() as db:
+        row = db.execute(
+            "SELECT id, payload FROM history WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+            (sid,),
+        ).fetchone()
+        assert row is not None
+        row_id, raw_payload = row
+        payload = json.loads(raw_payload)
+        payload["revision"] = None
+        db.execute(
+            "UPDATE history SET payload = ? WHERE id = ?",
+            (json.dumps(payload), row_id),
+        )
+
+    artifact.write_bytes(b"<p>V2</p>\r\n")
+    client.post(
+        url + "/approve", json={"choices": [{"label": "B"}]}
+    ).raise_for_status()
+    data = poll(client, url)
+    assert data["status"] == "approved"
+    assert [c["label"] for c in data["choices"]] == ["B"]

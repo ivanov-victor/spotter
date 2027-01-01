@@ -1281,4 +1281,75 @@ def test_round2_review_fixes_radio_resubmit_sync_reload_toast_and_form_submit(
     expect(page.locator("#toast")).to_contain_text("Drop Q2 — Drop Two")
 
 
+def test_round3_review_fixes_aba_resubmit_and_http_500_queue_error(
+    page: Page, start_spotter: Callable[..., SpotterServer]
+) -> None:
+    spotter = start_spotter(watch_interval=30.0)
+    _, sid, url = spotter.open_artifact(
+        """<!doctype html><html><body>
+        <section id="aba">
+          <label><input type="radio" name="aba" value="a" data-spotter-choice data-spotter-question="ABA" data-spotter-label="Radio A"> Radio A</label>
+          <label><input type="radio" name="aba" value="b" data-spotter-choice data-spotter-question="ABA" data-spotter-label="Radio B"> Radio B</label>
+          <button type="button" data-spotter-commit="aba">Send ABA</button>
+        </section>
+
+        <section id="q1">
+          <label><input type="checkbox" name="q1" value="1" data-spotter-choice data-spotter-question="Q1" data-spotter-label="Item One"> Item One</label>
+          <button type="button" data-spotter-commit="q1">Send Q1</button>
+        </section>
+        <section id="q2">
+          <label><input type="checkbox" name="q2" value="2" data-spotter-choice data-spotter-question="Q2" data-spotter-label="Item Two"> Item Two</label>
+          <button type="button" data-spotter-commit="q2">Send Q2</button>
+        </section>
+        </body></html>"""
+    )
+    _open_review(page, url)
+    frame = page.frame_locator("#artifact")
+
+    # I-01: A -> B -> A while the first A is in flight preserves the final A (tail-only dedup).
+    mode = {"fail_500": False, "n": 0}
+
+    def _route_feedback(route) -> None:
+        if route.request.method == "POST":
+            mode["n"] += 1
+            if mode["fail_500"]:
+                page.wait_for_timeout(250)
+                route.fulfill(status=500, content_type="text/plain", body="Server boom")
+                return
+            if mode["n"] == 1:
+                page.wait_for_timeout(300)
+        route.continue_()
+
+    page.route("**/api/sessions/*/feedback", _route_feedback)
+
+    frame.locator('input[value="a"]').check()
+    frame.locator('button[data-spotter-commit="aba"]').click()
+    frame.locator('input[value="b"]').check()
+    frame.locator('button[data-spotter-commit="aba"]').click()
+    frame.locator('input[value="a"]').check()
+    frame.locator('button[data-spotter-commit="aba"]').click()
+    expect(page.locator('.history-item-wrap[data-item-id="B1.1"]')).to_contain_text("Radio A")
+    expect(page.locator('.history-item-wrap[data-item-id="B2.1"]')).to_contain_text("Radio B")
+    expect(page.locator('.history-item-wrap[data-item-id="B3.1"]')).to_contain_text("Radio A")
+    polled = spotter.poll(sid)
+    assert polled["status"] == "feedback"
+    assert [(c["item_id"], c["label"]) for c in polled["choices"]] == [
+        ("B3.1", "Radio A"),
+    ]
+
+    # I-05: HTTP 500 while a second commit is queued shows the real server error and unsent items,
+    # NOT a misleading "File changed" toast.
+    mode["fail_500"] = True
+    frame.locator('input[value="1"]').check()
+    frame.locator('input[value="2"]').check()
+    frame.locator('button[data-spotter-commit="q1"]').click()
+    frame.locator('button[data-spotter-commit="q2"]').click()
+    toast = page.locator("#toast")
+    expect(toast).to_contain_text("Server boom")
+    expect(toast).to_contain_text("Not sent (2)")
+    expect(toast).to_contain_text("Q1 — Item One")
+    expect(toast).to_contain_text("Q2 — Item Two")
+    expect(toast).not_to_contain_text("File changed")
+
+
 

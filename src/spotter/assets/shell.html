@@ -1092,6 +1092,7 @@
           commitEmptyToast: "Select at least one option first.",
           commitUnboundToast: "Button is not bound to a choice group (use <form> or data-spotter-commit-scope).",
           commitQueueDropped: "File changed. Not sent ({n}): {items}. Review the updated page and send again.",
+          commitQueueFailed: "{err} · Not sent ({n}): {items}.",
           jsNone: "JS: none",
           jsNoneTip: "This HTML artifact contains no scripts.",
           jsBlocked: "⚠ JS blocked ({n}) · Allow",
@@ -1160,6 +1161,7 @@
           commitEmptyToast: "Сначала выберите хотя бы один вариант.",
           commitUnboundToast: "Кнопка не привязана к группе (нужен <form> или data-spotter-commit-scope).",
           commitQueueDropped: "Файл изменился. Не отправлены ({n}): {items}. Проверьте обновлённую страницу и отправьте ещё раз.",
+          commitQueueFailed: "{err} · Не отправлены ({n}): {items}.",
           jsNone: "JS: нет",
           jsNoneTip: "В этом HTML-файле нет скриптов.",
           jsBlocked: "⚠ JS блок ({n}) · Вкл",
@@ -2056,7 +2058,7 @@
         postToIframe({ type: "spotter:set_picker", enabled: pickerEnabled });
       }
 
-      function formatDroppedCommitToast(entries) {
+      function formatDroppedCommitToast(entries, errText) {
         const labels = [];
         const seen = new Set();
         for (const entry of entries || []) {
@@ -2071,7 +2073,9 @@
         }
         if (labels.length === 0) return "";
         const preview = labels.slice(0, 3).join(", ") + (labels.length > 3 ? ", …" : "");
-        return t("commitQueueDropped")
+        const template = errText ? t("commitQueueFailed") : t("commitQueueDropped");
+        return template
+          .replace("{err}", errText || "")
           .replace("{n}", String(labels.length))
           .replace("{items}", preview);
       }
@@ -2112,7 +2116,9 @@
         });
         if (resp.status === 409 && (endpoint === "approve" || endpoint === "feedback")) {
           reloadIframe();
-          throw new Error(t(endpoint === "approve" ? "staleApproval" : "staleFeedback"));
+          const err = new Error(t(endpoint === "approve" ? "staleApproval" : "staleFeedback"));
+          err.isStale = true;
+          throw err;
         }
         if (!resp.ok) {
           const text = await resp.text();
@@ -2244,11 +2250,13 @@
             };
             try {
               const res = await apiPost("feedback", payload);
-              postToIframe({
-                type: "spotter:clear_choices",
-                exactOnly: true,
-                choices: entry.choices.map((c) => Object.assign({}, c))
-              });
+              if (displayedRevision === entry.revision && !awaitingChoicesRestore) {
+                postToIframe({
+                  type: "spotter:clear_choices",
+                  exactOnly: true,
+                  choices: entry.choices.map((c) => Object.assign({}, c))
+                });
+              }
               recordSubmittedBatch(res.batch);
               syncTargetStates();
               renderActivity({ scrollToBottom: true });
@@ -2257,11 +2265,15 @@
               }
             } catch (err) {
               const rest = commitQueue.splice(0);
+              const isFileChange = Boolean((err && err.isStale) || lastDroppedCommitEntries.length > 0);
               const dropped = [entry].concat(lastDroppedCommitEntries, rest);
-              const dropMsg = lastDroppedCommitEntries.length > 0 || rest.length > 0
-                ? formatDroppedCommitToast(dropped)
-                : "";
               lastDroppedCommitEntries = [];
+              let dropMsg = "";
+              if (isFileChange) {
+                dropMsg = formatDroppedCommitToast(dropped);
+              } else if (rest.length > 0) {
+                dropMsg = formatDroppedCommitToast(dropped, String(err));
+              }
               showToast(dropMsg || String(err), true);
               break;
             }
@@ -2287,7 +2299,8 @@
           return;
         }
         const sig = commitSignature(choices, displayedRevision);
-        if (sig === inFlightCommitSig || commitQueue.some((entry) => entry.sig === sig)) {
+        const lastSig = commitQueue.length > 0 ? commitQueue[commitQueue.length - 1].sig : inFlightCommitSig;
+        if (sig === lastSig) {
           return;
         }
         commitQueue.push({
